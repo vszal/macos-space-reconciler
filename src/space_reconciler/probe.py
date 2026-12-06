@@ -1,0 +1,522 @@
+"""Milestone 1 diagnostic CLI for live macOS Space introspection and AX probing."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import subprocess
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from .macos_api import (
+    ax_dump_tree,
+    get_cursor_location,
+    is_accessibility_trusted,
+    is_key_down,
+    is_screen_locked,
+    kCGEventLeftMouseDown,
+    kCGEventLeftMouseDragged,
+    kCGEventLeftMouseUp,
+    kCGEventMouseMoved,
+    post_key_event,
+    post_mouse_event,
+    seconds_since_user_input,
+)
+from .state import DisplayState, Rect, SystemSnapshot, capture_snapshot, compute_seam_waypoint
+
+KEY_ESCAPE = 53
+
+
+def _pgrep_pids(name: str) -> list[int]:
+    proc = subprocess.run(
+        ["/usr/bin/pgrep", "-x", name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    pids: list[int] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            pids.append(int(line))
+    return pids
+
+
+def _bundle_info_for_executable(exe_path: str) -> dict[str, Any]:
+    path = Path(exe_path).resolve()
+    for parent in path.parents:
+        if parent.suffix == ".app":
+            plist_path = parent / "Contents" / "Info.plist"
+            if plist_path.is_file():
+                try:
+                    with plist_path.open("rb") as fh:
+                        plist = plistlib.load(fh)
+                    return {
+                        "app_bundle": str(parent),
+                        "bundle_id": plist.get("CFBundleIdentifier"),
+                        "bundle_name": plist.get("CFBundleName"),
+                        "bundle_version": plist.get("CFBundleShortVersionString"),
+                    }
+                except Exception as exc:
+                    return {"app_bundle": str(parent), "error": str(exc)}
+            return {"app_bundle": str(parent)}
+    return {}
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    snap = capture_snapshot()
+    trusted = is_accessibility_trusted(prompt=False)
+    locked = is_screen_locked()
+    idle = seconds_since_user_input()
+
+    if args.json:
+        payload = {
+            "ax_trusted": trusted,
+            "screen_locked": locked,
+            "seconds_since_user_input": round(idle, 3),
+            "snapshot": asdict(snap),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(
+        f"AXIsProcessTrusted={trusted} | screen_locked={locked} | "
+        f"seconds_since_user_input={idle:.3f}s"
+    )
+    print(f"Displays ({len(snap.displays)}):")
+    for disp in snap.displays:
+        b = disp.bounds
+        print(
+            f"  - role={disp.role} id={disp.display_id} main={disp.is_main} "
+            f"uuid={disp.uuid} bounds=({b.x:.0f}, {b.y:.0f}, {b.width:.0f}x{b.height:.0f}) "
+            f"current_space={disp.current_space_id}"
+        )
+        for idx, sp in enumerate(disp.spaces):
+            marker = "*" if sp.is_current else " "
+            print(
+                f"      [{idx}] {marker} space_id={sp.space_id:<4d} uuid={sp.uuid} "
+                f"type={sp.space_type} user_windows={sp.user_window_count}"
+            )
+    return 0
+
+
+def _emit_output(text: str, out_path: str | None) -> None:
+    if out_path:
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+
+
+def _cmd_probe_tcc(args: argparse.Namespace) -> int:
+    exe = sys.executable
+    real_exe = os.path.realpath(exe)
+    trusted = is_accessibility_trusted(prompt=args.prompt)
+    info = {
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "executable": exe,
+        "realpath": real_exe,
+        "ax_trusted": trusted,
+        "bundle": _bundle_info_for_executable(real_exe),
+    }
+    _emit_output(json.dumps(info, indent=2), args.out)
+    return 0
+
+
+def _is_mission_control_open() -> bool:
+    for pid in _pgrep_pids("Dock"):
+        for root in ax_dump_tree(pid, max_depth=3):
+            for child in root.get("children") or []:
+                if isinstance(child, dict) and child.get("identifier") == "mc":
+                    return True
+    return False
+
+
+def _wait_for_mission_control(expected_open: bool, timeout: float = 2.5) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _is_mission_control_open() == expected_open:
+            return True
+        time.sleep(0.1)
+    return _is_mission_control_open() == expected_open
+
+
+def _open_mission_control(delay: float, hover_displays: list[DisplayState] | None = None) -> None:
+    if not _is_mission_control_open():
+        subprocess.run(["/usr/bin/open", "-a", "Mission Control"], check=True)
+    _wait_for_mission_control(True, timeout=max(2.5, delay))
+    time.sleep(0.35)
+    if hover_displays:
+        for disp in hover_displays:
+            post_mouse_event(
+                kCGEventMouseMoved,
+                disp.bounds.center_x,
+                disp.bounds.y + 4.0,
+            )
+            time.sleep(0.35)
+
+
+def _close_mission_control() -> None:
+    if _is_mission_control_open():
+        post_key_event(KEY_ESCAPE, True)
+        time.sleep(0.03)
+        post_key_event(KEY_ESCAPE, False)
+        _wait_for_mission_control(False, timeout=2.0)
+
+
+def _cmd_probe_mc(args: argparse.Namespace) -> int:
+    snap = capture_snapshot()
+    wm_pids = _pgrep_pids("WindowManager")
+    dock_pids = _pgrep_pids("Dock")
+    hover_targets = snap.displays if args.hover else None
+
+    _open_mission_control(args.delay, hover_displays=hover_targets)
+    try:
+        output = {
+            "ax_trusted": is_accessibility_trusted(prompt=False),
+            "WindowManager": [
+                {"pid": pid, "tree": ax_dump_tree(pid, max_depth=args.depth)} for pid in wm_pids
+            ],
+            "Dock": [
+                {"pid": pid, "tree": ax_dump_tree(pid, max_depth=args.depth)} for pid in dock_pids
+            ],
+        }
+        _emit_output(json.dumps(output, indent=2), args.out)
+    finally:
+        _close_mission_control()
+    return 0
+
+
+def _find_spaces_list_rects_for_display(
+    trees: list[dict[str, Any]], bounds: Rect
+) -> list[dict[str, Any]]:
+    """Extract exact Space thumbnail rects from mc -> mc.display -> mc.spaces -> mc.spaces.list."""
+    displays: list[dict[str, Any]] = []
+
+    def find_by_id(node: dict[str, Any], target_id: str, out: list[dict[str, Any]]) -> None:
+        if node.get("identifier") == target_id:
+            out.append(node)
+        for child in node.get("children") or []:
+            if isinstance(child, dict):
+                find_by_id(child, target_id, out)
+
+    for root in trees:
+        find_by_id(root, "mc.display", displays)
+
+    best_display: dict[str, Any] | None = None
+    best_dist = float("inf")
+    for disp_node in displays:
+        pos = disp_node.get("position")
+        sz = disp_node.get("size")
+        if not (isinstance(pos, dict) and isinstance(sz, dict)):
+            continue
+        dist = (
+            abs(float(pos["x"]) - bounds.x)
+            + abs(float(pos["y"]) - bounds.y)
+            + abs(float(sz["width"]) - bounds.width)
+            + abs(float(sz["height"]) - bounds.height)
+        )
+        if dist < best_dist:
+            best_dist = dist
+            best_display = disp_node
+
+    if best_display is None or best_dist > 20.0:
+        return []
+
+    lists: list[dict[str, Any]] = []
+    find_by_id(best_display, "mc.spaces.list", lists)
+    if not lists:
+        return []
+
+    rects: list[dict[str, Any]] = []
+    for child in lists[0].get("children") or []:
+        if not isinstance(child, dict):
+            continue
+        pos = child.get("position")
+        sz = child.get("size")
+        if isinstance(pos, dict) and isinstance(sz, dict):
+            rects.append(
+                {
+                    "x": float(pos["x"]),
+                    "y": float(pos["y"]),
+                    "width": float(sz["width"]),
+                    "height": float(sz["height"]),
+                    "title": child.get("title", ""),
+                    "description": child.get("description", ""),
+                    "role": child.get("role", ""),
+                }
+            )
+    return sorted(rects, key=lambda r: r["x"])
+
+
+def _resolve_space(snap: SystemSnapshot, space_uuid: str) -> tuple[DisplayState, int] | None:
+    target = space_uuid.strip().upper()
+    for disp in snap.displays:
+        for idx, sp in enumerate(disp.spaces):
+            if sp.uuid.upper() == target:
+                return (disp, idx)
+    return None
+
+
+def _resolve_drag_coords(
+    src_disp: DisplayState,
+    src_idx: int,
+    dst_disp: DisplayState,
+    args: argparse.Namespace,
+) -> tuple[tuple[float, float], tuple[float, float], str]:
+    if (
+        args.src_x is not None
+        and args.src_y is not None
+        and args.dst_x is not None
+        and args.dst_y is not None
+    ):
+        return ((args.src_x, args.src_y), (args.dst_x, args.dst_y), "explicit_override")
+
+    wm_pids = _pgrep_pids("WindowManager")
+    dock_pids = _pgrep_pids("Dock")
+    trees: list[dict[str, Any]] = []
+    for pid in dock_pids + wm_pids:
+        trees.extend(ax_dump_tree(pid, max_depth=8))
+
+    src_rects = _find_spaces_list_rects_for_display(trees, src_disp.bounds)
+    dst_rects = _find_spaces_list_rects_for_display(trees, dst_disp.bounds)
+
+    if len(src_rects) > src_idx:
+        r = src_rects[src_idx]
+        src_pt = (r["x"] + r["width"] / 2.0, r["y"] + r["height"] / 2.0)
+        method = "ax_tree"
+    else:
+        # Calibrated fallback geometry for Mission Control Spaces bar thumbnails
+        count = max(len(src_disp.spaces), 1)
+        thumb_w = 160.0
+        gap = 20.0
+        total_w = count * thumb_w + (count - 1) * gap
+        start_x = src_disp.bounds.center_x - total_w / 2.0
+        src_pt = (
+            start_x + src_idx * (thumb_w + gap) + thumb_w / 2.0,
+            src_disp.bounds.y + 82.0,
+        )
+        method = "calibrated_fallback"
+
+    if dst_rects:
+        last = dst_rects[-1]
+        dst_pt = (last["x"] + last["width"] + 40.0, last["y"] + last["height"] / 2.0)
+    else:
+        dst_pt = (dst_disp.bounds.center_x + 120.0, dst_disp.bounds.y + 82.0)
+        if method == "ax_tree":
+            method = "ax_src_calibrated_dst"
+
+    return (src_pt, dst_pt, method)
+
+
+def _execute_seam_drag(
+    src_pt: tuple[float, float],
+    waypoint: tuple[float, float],
+    dst_pt: tuple[float, float],
+    src_bounds: Rect,
+    dst_bounds: Rect,
+) -> bool:
+    """Perform an interpolated drag across displays, returning False on user-input abort."""
+    import math
+
+    def user_interrupted(expected: tuple[float, float]) -> bool:
+        if is_key_down(KEY_ESCAPE):
+            return True
+        cur_x, cur_y = get_cursor_location()
+        return math.hypot(cur_x - expected[0], cur_y - expected[1]) > 45.0
+
+    def interpolate(p0: tuple[float, float], p1: tuple[float, float], steps: int) -> bool:
+        prev_x, prev_y = p0
+        for step in range(1, steps + 1):
+            if step > 1 and user_interrupted((prev_x, prev_y)):
+                return False
+            t = step / steps
+            nx = p0[0] + (p1[0] - p0[0]) * t
+            ny = p0[1] + (p1[1] - p0[1]) * t
+            post_mouse_event(
+                kCGEventLeftMouseDragged,
+                nx,
+                ny,
+                dx=int(round(nx - prev_x)),
+                dy=int(round(ny - prev_y)),
+            )
+            prev_x, prev_y = nx, ny
+            time.sleep(0.015)
+        return True
+
+    # Ensure source Spaces bar is expanded right before pickup.
+    post_mouse_event(kCGEventMouseMoved, src_bounds.center_x, src_bounds.y + 4.0)
+    time.sleep(0.25)
+    post_mouse_event(kCGEventMouseMoved, src_pt[0], src_pt[1])
+    time.sleep(0.15)
+    post_mouse_event(kCGEventLeftMouseDown, src_pt[0], src_pt[1], click_state=1)
+    time.sleep(0.15)
+
+    if not interpolate(src_pt, waypoint, steps=18):
+        post_mouse_event(kCGEventLeftMouseUp, waypoint[0], waypoint[1], click_state=1)
+        return False
+
+    # Hover target top band briefly so macOS expands the destination Spaces bar.
+    top_hover = (dst_bounds.center_x, dst_bounds.y + 8.0)
+    if not interpolate(waypoint, top_hover, steps=12):
+        post_mouse_event(kCGEventLeftMouseUp, top_hover[0], top_hover[1], click_state=1)
+        return False
+    time.sleep(0.25)
+
+    if not interpolate(top_hover, dst_pt, steps=14):
+        post_mouse_event(kCGEventLeftMouseUp, dst_pt[0], dst_pt[1], click_state=1)
+        return False
+
+    time.sleep(0.15)
+    post_mouse_event(kCGEventLeftMouseUp, dst_pt[0], dst_pt[1], click_state=1)
+    return True
+
+
+def _cmd_probe_drag(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        if not is_accessibility_trusted(prompt=False):
+            print("ERROR: Accessibility (AXIsProcessTrusted) is False; grant permission first.", file=sys.stderr)
+            return 2
+        if is_screen_locked():
+            print("ERROR: Screen is locked; aborting.", file=sys.stderr)
+            return 2
+
+    snap = capture_snapshot()
+    found = _resolve_space(snap, args.space_uuid)
+    if found is None:
+        print(f"ERROR: Space UUID {args.space_uuid} not found in live snapshot.", file=sys.stderr)
+        return 1
+
+    src_disp, src_idx = found
+    dst_candidates = [d for d in snap.displays if d.role == args.target_role]
+    if not dst_candidates:
+        print(f"ERROR: No active display with role={args.target_role!r}.", file=sys.stderr)
+        return 1
+    dst_disp = dst_candidates[0]
+
+    if src_disp.display_id != dst_disp.display_id and len(src_disp.spaces) <= 1:
+        print(
+            f"ERROR: Refusing cross-display move; source display {src_disp.role} only has 1 Space.",
+            file=sys.stderr,
+        )
+        return 2
+
+    result_payload: dict[str, Any] = {}
+    _open_mission_control(args.delay, hover_displays=[src_disp, dst_disp])
+    try:
+        src_pt, dst_pt, method = _resolve_drag_coords(src_disp, src_idx, dst_disp, args)
+        waypoint = compute_seam_waypoint(src_disp.bounds, dst_disp.bounds)
+        result_payload["plan"] = {
+            "space_uuid": args.space_uuid.upper(),
+            "src_role": src_disp.role,
+            "dst_role": dst_disp.role,
+            "method": method,
+            "src_pt": src_pt,
+            "seam_waypoint": waypoint,
+            "dst_pt": dst_pt,
+            "dry_run": args.dry_run,
+        }
+        if args.dry_run:
+            _emit_output(json.dumps(result_payload, indent=2), args.out)
+            return 0
+
+        ok = _execute_seam_drag(src_pt, waypoint, dst_pt, src_disp.bounds, dst_disp.bounds)
+        time.sleep(0.5)
+    finally:
+        _close_mission_control()
+
+    if not ok:
+        result_payload["aborted"] = True
+        _emit_output(json.dumps(result_payload, indent=2), args.out)
+        return 3
+
+    after = capture_snapshot()
+    moved = _resolve_space(after, args.space_uuid)
+    verified = moved is not None and moved[0].role == args.target_role
+    result_payload["post_drag"] = {
+        "verified": verified,
+        "role": moved[0].role if moved else None,
+        "index": moved[1] if moved else None,
+    }
+
+    if args.revert and verified and moved is not None:
+        rev_disp, rev_idx = moved
+        _open_mission_control(args.delay, hover_displays=[rev_disp, src_disp])
+        try:
+            r_src, r_dst, r_method = _resolve_drag_coords(rev_disp, rev_idx, src_disp, args)
+            r_wp = compute_seam_waypoint(rev_disp.bounds, src_disp.bounds)
+            rev_drag_ok = _execute_seam_drag(r_src, r_wp, r_dst, rev_disp.bounds, src_disp.bounds)
+            time.sleep(0.5)
+        finally:
+            _close_mission_control()
+        final_snap = capture_snapshot()
+        restored = _resolve_space(final_snap, args.space_uuid)
+        rev_ok = rev_drag_ok and restored is not None and restored[0].role == src_disp.role
+        result_payload["post_revert"] = {
+            "verified": rev_ok,
+            "method": r_method,
+            "role": restored[0].role if restored else None,
+            "index": restored[1] if restored else None,
+        }
+        _emit_output(json.dumps(result_payload, indent=2), args.out)
+        return 0 if rev_ok else 1
+
+    _emit_output(json.dumps(result_payload, indent=2), args.out)
+    return 0 if verified else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build argument parser for space_reconciler.probe."""
+    parser = argparse.ArgumentParser(prog="space_reconciler.probe")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Inspect live displays, Spaces, and window counts.")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON instead of text.")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_tcc = sub.add_parser("probe-tcc", help="Inspect Accessibility trust and Python.app bundle info.")
+    p_tcc.add_argument("--prompt", action="store_true", help="Prompt macOS Accessibility dialog if untrusted.")
+    p_tcc.add_argument("--out", default=None, help="Write JSON output to file.")
+    p_tcc.set_defaults(func=_cmd_probe_tcc)
+
+    p_mc = sub.add_parser("probe-mc", help="Dump WindowManager and Dock AX trees while Mission Control is open.")
+    p_mc.add_argument("--delay", type=float, default=1.0, help="Seconds to wait after opening Mission Control.")
+    p_mc.add_argument("--depth", type=int, default=8, help="Max AX tree recursion depth.")
+    p_mc.add_argument("--hover", action="store_true", help="Hover display top edges to expand Spaces bars.")
+    p_mc.add_argument("--out", default=None, help="Write JSON output to file.")
+    p_mc.set_defaults(func=_cmd_probe_mc)
+
+    p_drag = sub.add_parser("probe-drag", help="Execute a controlled single-Space drag test.")
+    p_drag.add_argument("--space-uuid", required=True, help="Target Space UUID to move.")
+    p_drag.add_argument("--target-role", required=True, choices=["builtin", "external"], help="Target display role.")
+    p_drag.add_argument("--dry-run", action="store_true", help="Resolve coordinates without dragging.")
+    p_drag.add_argument("--revert", action="store_true", help="Drag the Space back to its starting display.")
+    p_drag.add_argument("--delay", type=float, default=1.0, help="Seconds to wait after opening Mission Control.")
+    p_drag.add_argument("--src-x", type=float, default=None)
+    p_drag.add_argument("--src-y", type=float, default=None)
+    p_drag.add_argument("--dst-x", type=float, default=None)
+    p_drag.add_argument("--dst-y", type=float, default=None)
+    p_drag.add_argument("--out", default=None, help="Write JSON output to file.")
+    p_drag.set_defaults(func=_cmd_probe_drag)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
