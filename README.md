@@ -19,6 +19,7 @@ If you move a MacBook between undocked mode, a home monitor, and different offic
 
 ## Requirements
 
+- **Display setup (v1 scope):** `1` built-in MacBook display plus `1` external display (3+ displays and clamshell dual-external setups are not supported in v1; see [Known limitations](#known-limitations)).
 - macOS with SIP enabled (tested on macOS 26 Tahoe on Apple Silicon; built for modern macOS with *Displays have separate Spaces* enabled).
 - Python 3.10+ installed as a macOS framework bundle containing `Python.app` (for example, the official [python.org](https://www.python.org/downloads/macos/) installer or Homebrew Python framework).
 - One-time **Accessibility** permission granted to `Python.app` in *System Settings > Privacy & Security > Accessibility*.
@@ -164,7 +165,7 @@ Four independent layers let you stop automation or remove the tool immediately:
 
 ## Known limitations
 
-- **Two-display scope:** Reconciles setups with `1` built-in display and `1` external display. When `1` display (undocked) or `>=3` displays are active, the tool safely no-ops without modifying `layout.json`.
+- **Two-display scope (`1` built-in + `1` external only):** v1 only reconciles a built-in MacBook display paired with a single external monitor. Setups with `1` active display (undocked or clamshell with 1 external), `>=3` active displays (laptop + 2+ externals), or clamshell mode with `2+` external displays (`0` built-in) are not supported and safely no-op without touching Mission Control or modifying `layout.json`.
 - **Visual Mission Control flash:** Because macOS provides no public API to move native Spaces with SIP enabled, out-of-order restores briefly open Mission Control (~2–4 s) to drag Space thumbnails. When Spaces already match `layout.json`, reconciliation finishes in `<50 ms` without opening Mission Control.
 - **Private read-only API caveat:** Space UUID discovery uses read-only calls into macOS's `SkyLight` framework (`SLSCopyManagedDisplaySpaces` and `SLSCopySpacesForWindows`). Future major macOS releases can change private frameworks or Mission Control Accessibility structures.
 
