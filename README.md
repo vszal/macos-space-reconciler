@@ -84,6 +84,26 @@ Check health and logs anytime:
 tail -n 20 ~/Library/Logs/space-reconciler.log
 ```
 
+## Keyboard shortcuts
+
+While the background LaunchAgent (`spaces-sync watch`) is running, the following shortcuts are active:
+
+| Shortcut | Action | Config key | Notes |
+|---|---|---|---|
+| `Ctrl+Opt+Cmd+R` (`⌃⌥⌘R`) | Restore saved Space layout now | `options.hotkey_restore` | Runs immediately; `<50 ms` no-op if already aligned. Ignored while `DISABLED` or screen-locked. |
+| `Ctrl+Opt+Cmd+S` (`⌃⌥⌘S`) | Save current 2-display layout now | `options.hotkey_save` | Snapshots current Spaces to `layout.json` (archiving the previous layout to `history/`). Useful after an aborted restore or whenever you want an immediate checkpoint without waiting for the `5 s` auto-persist debounce. |
+| `Esc` | Abort active restore immediately | *(built-in)* | Releases any active drag, exits Mission Control, stops remaining steps, and pauses auto-persist until restored or saved. |
+
+### Customizing or disabling hotkeys
+
+Edit `hotkey_restore` or `hotkey_save` under `"options"` in `~/.config/space-reconciler/layout.json`, then reload the LaunchAgent (`./bin/spaces-sync stop && ./bin/spaces-sync start`):
+
+- **Modifiers:** `ctrl` (`control`), `opt` (`option`, `alt`), `cmd` (`command`), `shift`
+- **Primary keys:** Single letter `a`–`z`, combined with `+` (for example, `"ctrl+shift+cmd+r"`)
+- **Disable a shortcut:** Set its value to `""` (empty string)
+
+Global hotkeys use a passive listen-only macOS `CGEventTap`, so the watcher never blocks or intercepts normal keyboard input.
+
 ## CLI reference
 
 | Command | Description |
