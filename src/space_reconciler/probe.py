@@ -1,9 +1,10 @@
-"""Milestone 1 diagnostic CLI for live macOS Space introspection and AX probing."""
+"""Diagnostic CLI for live macOS Space introspection and AX probing."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import plistlib
 import subprocess
@@ -13,7 +14,9 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .config import atomic_write_text, is_disabled
 from .macos_api import (
+    KEY_ESCAPE,
     ax_dump_tree,
     get_cursor_location,
     is_accessibility_trusted,
@@ -29,16 +32,20 @@ from .macos_api import (
 )
 from .state import DisplayState, Rect, SystemSnapshot, capture_snapshot, compute_seam_waypoint
 
-KEY_ESCAPE = 53
+MISSION_CONTROL_APP_PATH = "/System/Applications/Mission Control.app"
 
 
 def _pgrep_pids(name: str) -> list[int]:
-    proc = subprocess.run(
-        ["/usr/bin/pgrep", "-x", name],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pgrep", "-u", str(os.getuid()), "-x", name],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
     if proc.returncode != 0:
         return []
     pids: list[int] = []
@@ -109,11 +116,24 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _emit_output(text: str, out_path: str | None) -> None:
     if out_path:
-        dest = Path(out_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text + "\n", encoding="utf-8")
+        atomic_write_text(Path(out_path), text + "\n")
     else:
         print(text)
+
+
+def _redact_ax_tree(node: Any) -> Any:
+    """Recursively redact sensitive window/Space title and description strings."""
+    if isinstance(node, list):
+        return [_redact_ax_tree(item) for item in node]
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in ("title", "description") and isinstance(v, str):
+                out[k] = "[redacted]"
+            else:
+                out[k] = _redact_ax_tree(v)
+        return out
+    return node
 
 
 def _cmd_probe_tcc(args: argparse.Namespace) -> int:
@@ -152,8 +172,9 @@ def _wait_for_mission_control(expected_open: bool, timeout: float = 2.5) -> bool
 
 def _open_mission_control(delay: float, hover_displays: list[DisplayState] | None = None) -> None:
     if not _is_mission_control_open():
-        subprocess.run(["/usr/bin/open", "-a", "Mission Control"], check=True)
-    _wait_for_mission_control(True, timeout=max(2.5, delay))
+        subprocess.run(["/usr/bin/open", MISSION_CONTROL_APP_PATH], timeout=5.0, check=True)
+    if not _wait_for_mission_control(True, timeout=max(2.5, delay)):
+        raise RuntimeError("Mission Control failed to open within timeout")
     time.sleep(0.35)
     if hover_displays:
         for disp in hover_displays:
@@ -167,28 +188,51 @@ def _open_mission_control(delay: float, hover_displays: list[DisplayState] | Non
 
 def _close_mission_control() -> None:
     if _is_mission_control_open():
-        post_key_event(KEY_ESCAPE, True)
-        time.sleep(0.03)
-        post_key_event(KEY_ESCAPE, False)
+        key_down_sent = False
+        try:
+            post_key_event(KEY_ESCAPE, True)
+            key_down_sent = True
+            time.sleep(0.03)
+        finally:
+            if key_down_sent:
+                post_key_event(KEY_ESCAPE, False)
         _wait_for_mission_control(False, timeout=2.0)
 
 
 def _cmd_probe_mc(args: argparse.Namespace) -> int:
+    if is_disabled():
+        print("ERROR: Emergency DISABLED sentinel is active; aborting.", file=sys.stderr)
+        return 2
+    if is_screen_locked():
+        print("ERROR: Screen is locked; aborting.", file=sys.stderr)
+        return 2
+    if not is_accessibility_trusted(prompt=False):
+        print("ERROR: Accessibility (AXIsProcessTrusted) is False; grant permission first.", file=sys.stderr)
+        return 2
+
     snap = capture_snapshot()
     wm_pids = _pgrep_pids("WindowManager")
     dock_pids = _pgrep_pids("Dock")
     hover_targets = snap.displays if args.hover else None
+    include_titles = bool(getattr(args, "include_titles", False))
 
-    _open_mission_control(args.delay, hover_displays=hover_targets)
     try:
+        _open_mission_control(args.delay, hover_displays=hover_targets)
+        wm_entries = [
+            {"pid": pid, "tree": ax_dump_tree(pid, max_depth=args.depth)} for pid in wm_pids
+        ]
+        dock_entries = [
+            {"pid": pid, "tree": ax_dump_tree(pid, max_depth=args.depth)} for pid in dock_pids
+        ]
+        if not include_titles:
+            wm_entries = _redact_ax_tree(wm_entries)
+            dock_entries = _redact_ax_tree(dock_entries)
+
         output = {
-            "ax_trusted": is_accessibility_trusted(prompt=False),
-            "WindowManager": [
-                {"pid": pid, "tree": ax_dump_tree(pid, max_depth=args.depth)} for pid in wm_pids
-            ],
-            "Dock": [
-                {"pid": pid, "tree": ax_dump_tree(pid, max_depth=args.depth)} for pid in dock_pids
-            ],
+            "ax_trusted": True,
+            "titles_redacted": not include_titles,
+            "WindowManager": wm_entries,
+            "Dock": dock_entries,
         }
         _emit_output(json.dumps(output, indent=2), args.out)
     finally:
@@ -272,6 +316,8 @@ def _resolve_drag_coords(
     src_idx: int,
     dst_disp: DisplayState,
     args: argparse.Namespace,
+    *,
+    allow_ax: bool = True,
 ) -> tuple[tuple[float, float], tuple[float, float], str]:
     if (
         args.src_x is not None
@@ -281,21 +327,22 @@ def _resolve_drag_coords(
     ):
         return ((args.src_x, args.src_y), (args.dst_x, args.dst_y), "explicit_override")
 
-    wm_pids = _pgrep_pids("WindowManager")
-    dock_pids = _pgrep_pids("Dock")
-    trees: list[dict[str, Any]] = []
-    for pid in dock_pids + wm_pids:
-        trees.extend(ax_dump_tree(pid, max_depth=8))
-
-    src_rects = _find_spaces_list_rects_for_display(trees, src_disp.bounds)
-    dst_rects = _find_spaces_list_rects_for_display(trees, dst_disp.bounds)
+    src_rects: list[dict[str, Any]] = []
+    dst_rects: list[dict[str, Any]] = []
+    if allow_ax:
+        wm_pids = _pgrep_pids("WindowManager")
+        dock_pids = _pgrep_pids("Dock")
+        trees: list[dict[str, Any]] = []
+        for pid in dock_pids + wm_pids:
+            trees.extend(ax_dump_tree(pid, max_depth=8))
+        src_rects = _find_spaces_list_rects_for_display(trees, src_disp.bounds)
+        dst_rects = _find_spaces_list_rects_for_display(trees, dst_disp.bounds)
 
     if len(src_rects) > src_idx:
         r = src_rects[src_idx]
         src_pt = (r["x"] + r["width"] / 2.0, r["y"] + r["height"] / 2.0)
         method = "ax_tree"
     else:
-        # Calibrated fallback geometry for Mission Control Spaces bar thumbnails
         count = max(len(src_disp.spaces), 1)
         thumb_w = 160.0
         gap = 20.0
@@ -326,18 +373,22 @@ def _execute_seam_drag(
     dst_bounds: Rect,
 ) -> bool:
     """Perform an interpolated drag across displays, returning False on user-input abort."""
-    import math
 
     def user_interrupted(expected: tuple[float, float]) -> bool:
+        if is_disabled():
+            return True
         if is_key_down(KEY_ESCAPE):
             return True
         cur_x, cur_y = get_cursor_location()
         return math.hypot(cur_x - expected[0], cur_y - expected[1]) > 45.0
 
+    last_pt = src_pt
+
     def interpolate(p0: tuple[float, float], p1: tuple[float, float], steps: int) -> bool:
+        nonlocal last_pt
         prev_x, prev_y = p0
         for step in range(1, steps + 1):
-            if step > 1 and user_interrupted((prev_x, prev_y)):
+            if user_interrupted((prev_x, prev_y)):
                 return False
             t = step / steps
             nx = p0[0] + (p1[0] - p0[0]) * t
@@ -350,38 +401,47 @@ def _execute_seam_drag(
                 dy=int(round(ny - prev_y)),
             )
             prev_x, prev_y = nx, ny
+            last_pt = (nx, ny)
             time.sleep(0.015)
         return True
 
-    # Ensure source Spaces bar is expanded right before pickup.
     post_mouse_event(kCGEventMouseMoved, src_bounds.center_x, src_bounds.y + 4.0)
     time.sleep(0.25)
     post_mouse_event(kCGEventMouseMoved, src_pt[0], src_pt[1])
     time.sleep(0.15)
-    post_mouse_event(kCGEventLeftMouseDown, src_pt[0], src_pt[1], click_state=1)
-    time.sleep(0.15)
-
-    if not interpolate(src_pt, waypoint, steps=18):
-        post_mouse_event(kCGEventLeftMouseUp, waypoint[0], waypoint[1], click_state=1)
+    if user_interrupted(src_pt):
         return False
 
-    # Hover target top band briefly so macOS expands the destination Spaces bar.
-    top_hover = (dst_bounds.center_x, dst_bounds.y + 8.0)
-    if not interpolate(waypoint, top_hover, steps=12):
-        post_mouse_event(kCGEventLeftMouseUp, top_hover[0], top_hover[1], click_state=1)
-        return False
-    time.sleep(0.25)
+    mouse_down = False
+    try:
+        post_mouse_event(kCGEventLeftMouseDown, src_pt[0], src_pt[1], click_state=1)
+        mouse_down = True
+        time.sleep(0.15)
 
-    if not interpolate(top_hover, dst_pt, steps=14):
-        post_mouse_event(kCGEventLeftMouseUp, dst_pt[0], dst_pt[1], click_state=1)
-        return False
+        if not interpolate(src_pt, waypoint, steps=18):
+            return False
 
-    time.sleep(0.15)
-    post_mouse_event(kCGEventLeftMouseUp, dst_pt[0], dst_pt[1], click_state=1)
-    return True
+        top_hover = (dst_bounds.center_x, dst_bounds.y + 8.0)
+        if not interpolate(waypoint, top_hover, steps=12):
+            return False
+        if user_interrupted(last_pt):
+            return False
+        time.sleep(0.25)
+
+        if not interpolate(top_hover, dst_pt, steps=14):
+            return False
+
+        time.sleep(0.15)
+        return True
+    finally:
+        if mouse_down:
+            post_mouse_event(kCGEventLeftMouseUp, last_pt[0], last_pt[1], click_state=1)
 
 
 def _cmd_probe_drag(args: argparse.Namespace) -> int:
+    if is_disabled():
+        print("ERROR: Emergency DISABLED sentinel is active; aborting.", file=sys.stderr)
+        return 2
     if not args.dry_run:
         if not is_accessibility_trusted(prompt=False):
             print("ERROR: Accessibility (AXIsProcessTrusted) is False; grant permission first.", file=sys.stderr)
@@ -403,17 +463,17 @@ def _cmd_probe_drag(args: argparse.Namespace) -> int:
         return 1
     dst_disp = dst_candidates[0]
 
-    if src_disp.display_id != dst_disp.display_id and len(src_disp.spaces) <= 1:
+    src_desktop_count = sum(1 for sp in src_disp.spaces if sp.space_type == 0)
+    if src_disp.display_id != dst_disp.display_id and src_desktop_count <= 1:
         print(
-            f"ERROR: Refusing cross-display move; source display {src_disp.role} only has 1 Space.",
+            f"ERROR: Refusing cross-display move; source display {src_disp.role} only has 1 Desktop Space.",
             file=sys.stderr,
         )
         return 2
 
     result_payload: dict[str, Any] = {}
-    _open_mission_control(args.delay, hover_displays=[src_disp, dst_disp])
-    try:
-        src_pt, dst_pt, method = _resolve_drag_coords(src_disp, src_idx, dst_disp, args)
+    if args.dry_run:
+        src_pt, dst_pt, method = _resolve_drag_coords(src_disp, src_idx, dst_disp, args, allow_ax=False)
         waypoint = compute_seam_waypoint(src_disp.bounds, dst_disp.bounds)
         result_payload["plan"] = {
             "space_uuid": args.space_uuid.upper(),
@@ -423,12 +483,25 @@ def _cmd_probe_drag(args: argparse.Namespace) -> int:
             "src_pt": src_pt,
             "seam_waypoint": waypoint,
             "dst_pt": dst_pt,
-            "dry_run": args.dry_run,
+            "dry_run": True,
         }
-        if args.dry_run:
-            _emit_output(json.dumps(result_payload, indent=2), args.out)
-            return 0
+        _emit_output(json.dumps(result_payload, indent=2), args.out)
+        return 0
 
+    _open_mission_control(args.delay, hover_displays=[src_disp, dst_disp])
+    try:
+        src_pt, dst_pt, method = _resolve_drag_coords(src_disp, src_idx, dst_disp, args, allow_ax=True)
+        waypoint = compute_seam_waypoint(src_disp.bounds, dst_disp.bounds)
+        result_payload["plan"] = {
+            "space_uuid": args.space_uuid.upper(),
+            "src_role": src_disp.role,
+            "dst_role": dst_disp.role,
+            "method": method,
+            "src_pt": src_pt,
+            "seam_waypoint": waypoint,
+            "dst_pt": dst_pt,
+            "dry_run": False,
+        }
         ok = _execute_seam_drag(src_pt, waypoint, dst_pt, src_disp.bounds, dst_disp.bounds)
         time.sleep(0.5)
     finally:
@@ -452,7 +525,7 @@ def _cmd_probe_drag(args: argparse.Namespace) -> int:
         rev_disp, rev_idx = moved
         _open_mission_control(args.delay, hover_displays=[rev_disp, src_disp])
         try:
-            r_src, r_dst, r_method = _resolve_drag_coords(rev_disp, rev_idx, src_disp, args)
+            r_src, r_dst, r_method = _resolve_drag_coords(rev_disp, rev_idx, src_disp, args, allow_ax=True)
             r_wp = compute_seam_waypoint(rev_disp.bounds, src_disp.bounds)
             rev_drag_ok = _execute_seam_drag(r_src, r_wp, r_dst, rev_disp.bounds, src_disp.bounds)
             time.sleep(0.5)
@@ -492,6 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mc.add_argument("--delay", type=float, default=1.0, help="Seconds to wait after opening Mission Control.")
     p_mc.add_argument("--depth", type=int, default=8, help="Max AX tree recursion depth.")
     p_mc.add_argument("--hover", action="store_true", help="Hover display top edges to expand Spaces bars.")
+    p_mc.add_argument("--include-titles", action="store_true", help="Include unredacted AXTitle/AXDescription strings.")
     p_mc.add_argument("--out", default=None, help="Write JSON output to file.")
     p_mc.set_defaults(func=_cmd_probe_mc)
 

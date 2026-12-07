@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import os
+import stat
+import subprocess
+import threading
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
-from .config import LayoutConfig, is_disabled, lock_file_path
-from .macos_api import is_screen_locked
+from .config import LayoutConfig, ensure_private_dir, is_disabled, lock_file_path
+from .macos_api import MacOSFrameworkUnavailableError, is_accessibility_trusted, is_screen_locked
 from .mission_control import MissionControlSession, UserAbortError
 from .planner import (
     DeleteEmptySpace,
@@ -21,6 +26,8 @@ from .planner import (
     build_plan,
 )
 from .state import DisplayState, SystemSnapshot, capture_snapshot
+
+MAX_LOG_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -40,6 +47,39 @@ def get_log_path() -> Path:
     return Path(raw).expanduser()
 
 
+def append_json_log(
+    entry: dict[str, Any],
+    *,
+    log_path: Path | None = None,
+    max_bytes: int = MAX_LOG_BYTES,
+) -> None:
+    """Append a single JSON line securely (0600, O_NOFOLLOW) with bounded size rotation."""
+    target = log_path or get_log_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            st = target.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                return
+            if stat.S_ISREG(st.st_mode) and st.st_size >= max_bytes:
+                rotated = target.with_name(f"{target.name}.1")
+                os.replace(target, rotated)
+        except FileNotFoundError:
+            pass
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            payload = (json.dumps(entry) + "\n").encode("utf-8")
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+    except OSError:
+        # Sandboxed runs or read-only log mounts should not fail reconciliation.
+        pass
+
+
 def _write_log(result: ReconcileResult, dry_run: bool) -> None:
     entry = {
         "ts": round(time.time(), 3),
@@ -50,38 +90,33 @@ def _write_log(result: ReconcileResult, dry_run: bool) -> None:
         "dry_run": dry_run,
         "message": result.message,
     }
-    log_path = get_log_path()
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry) + "\n")
-    except OSError:
-        # Sandboxed runs or read-only log mounts should not fail reconciliation.
-        pass
+    append_json_log(entry)
 
 
 @contextmanager
 def _exclusive_reconcile_lock() -> Iterator[bool]:
     lock_path = lock_file_path()
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = lock_path.open("a+", encoding="utf-8")
+        ensure_private_dir(lock_path.parent)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        os.fchmod(fd, 0o600)
     except OSError:
-        yield True
+        yield False
         return
 
     try:
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
             yield False
             return
         try:
             yield True
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
-        fh.close()
+        os.close(fd)
 
 
 def _topology_signature(snap: SystemSnapshot) -> tuple[tuple[str, tuple[tuple[str, int], ...]], ...]:
@@ -140,26 +175,26 @@ def _ensure_inactive_before_drag(
     cfg: LayoutConfig,
     step: Any,
     snapshot_fn: Callable[[], SystemSnapshot],
-) -> SystemSnapshot:
+) -> tuple[SystemSnapshot, bool]:
     """Switch away from an active Space before dragging it, if another Desktop exists on its display."""
     if not isinstance(step, (MoveSpaceToDisplay, ReorderSpaceOnDisplay)):
-        return snap
+        return (snap, False)
     if not hasattr(actuator, "activate_space"):
-        return snap
+        return (snap, False)
     found = _find_space(snap, step.space_uuid)
     if found is None:
-        return snap
+        return (snap, False)
     disp, idx = found
     if not disp.spaces[idx].is_current:
-        return snap
+        return (snap, False)
 
     stay_entries = cfg.builtin if disp.role == "builtin" else cfg.external
     stay_uuids = {e.uuid.upper() for e in stay_entries}
     alt_idx = _pick_alternate_desktop_index(disp, idx, stay_uuids)
     if alt_idx is None:
-        return snap
+        return (snap, False)
     actuator.activate_space(disp, alt_idx)
-    return snapshot_fn()
+    return (snapshot_fn(), True)
 
 
 def _dispatch_step(actuator: Any, snap: SystemSnapshot, step: Any) -> None:
@@ -181,7 +216,11 @@ def _dispatch_step(actuator: Any, snap: SystemSnapshot, step: Any) -> None:
         if found is None:
             raise RuntimeError(f"Cannot resolve DeleteEmptySpace {step}")
         disp, idx = found
-        actuator.delete_empty_space(disp, idx)
+        sig = inspect.signature(actuator.delete_empty_space)
+        if "expected_uuid" in sig.parameters:
+            actuator.delete_empty_space(disp, idx, expected_uuid=step.space_uuid)
+        else:
+            actuator.delete_empty_space(disp, idx)
     else:
         raise TypeError(f"Unsupported plan step: {type(step).__name__}")
 
@@ -191,16 +230,27 @@ def reconcile(
     *,
     dry_run: bool = False,
     allow_delete_empty: bool | None = None,
-    snapshot_fn: Callable[[], SystemSnapshot] = capture_snapshot,
+    snapshot_fn: Callable[[], SystemSnapshot] | None = None,
     actuator_factory: Callable[[list[DisplayState]], Any] | None = None,
-    is_locked_fn: Callable[[], bool] = is_screen_locked,
-    is_disabled_fn: Callable[[], bool] = is_disabled,
-    settle_fn: Callable[[float], None] = time.sleep,
+    is_locked_fn: Callable[[], bool] | None = None,
+    is_disabled_fn: Callable[[], bool] | None = None,
+    is_trusted_fn: Callable[[], bool] | None = None,
+    abort_event: threading.Event | None = None,
+    settle_fn: Callable[[float], None] | None = None,
     max_steps: int = 20,
     max_consecutive_misses: int = 2,
 ) -> ReconcileResult:
     """Run closed-loop Space reconciliation against cfg."""
     t0 = time.monotonic()
+    snap_fn = snapshot_fn if snapshot_fn is not None else capture_snapshot
+    locked_check = is_locked_fn if is_locked_fn is not None else is_screen_locked
+    disabled_check = is_disabled_fn if is_disabled_fn is not None else is_disabled
+    sleep_fn = settle_fn if settle_fn is not None else time.sleep
+    trusted_check = (
+        is_trusted_fn
+        if is_trusted_fn is not None
+        else (lambda: is_accessibility_trusted(prompt=False))
+    )
 
     def finish(status: str, steps_executed: int, message: str, aligned: bool) -> ReconcileResult:
         res = ReconcileResult(
@@ -217,13 +267,29 @@ def reconcile(
         if not acquired:
             return finish("locked", 0, "reconcile lock is already held", False)
 
-        if is_disabled_fn():
+        if disabled_check():
             return finish("disabled", 0, "emergency DISABLED sentinel is active", False)
 
-        if is_locked_fn():
+        if abort_event is not None and abort_event.is_set():
+            return finish("aborted", 0, "abort event is active", False)
+
+        if locked_check():
             return finish("screen_locked", 0, "screen is locked", False)
 
-        snap = snapshot_fn()
+        if not dry_run and not trusted_check():
+            return finish("untrusted", 0, "Accessibility permission is not granted", False)
+
+        try:
+            snap = snap_fn()
+        except (
+            MacOSFrameworkUnavailableError,
+            RuntimeError,
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+        ) as exc:
+            return finish("error", 0, str(exc), False)
+
         initial_plan = build_plan(snap, cfg, allow_delete_empty=allow_delete_empty)
         if initial_plan.already_aligned:
             return finish("noop", 0, "already aligned", True)
@@ -235,13 +301,29 @@ def reconcile(
             summary = "; ".join(_format_step(s) for s in initial_plan.steps)
             return finish("dry_run", 0, summary, False)
 
-        factory = actuator_factory or (lambda displays: MissionControlSession(displays))
+        factory = actuator_factory or (
+            lambda displays: MissionControlSession(
+                displays,
+                abort_event=abort_event,
+                is_locked_fn=locked_check,
+                is_trusted_fn=trusted_check,
+            )
+        )
         steps_executed = 0
         consecutive_misses = 0
 
         try:
             with factory(snap.displays) as actuator:
                 for _ in range(max_steps):
+                    if disabled_check():
+                        return finish("disabled", steps_executed, "emergency DISABLED sentinel is active", False)
+                    if abort_event is not None and abort_event.is_set():
+                        return finish("aborted", steps_executed, "abort event signaled", False)
+                    if locked_check():
+                        return finish("screen_locked", steps_executed, "screen is locked", False)
+                    if not trusted_check():
+                        return finish("untrusted", steps_executed, "Accessibility permission revoked", False)
+
                     plan = build_plan(snap, cfg, allow_delete_empty=allow_delete_empty)
                     if plan.already_aligned:
                         return finish("restored", steps_executed, "aligned", True)
@@ -250,12 +332,21 @@ def reconcile(
                         return finish(plan.reason, steps_executed, detail, False)
 
                     step = plan.steps[0]
-                    snap = _ensure_inactive_before_drag(actuator, snap, cfg, step, snapshot_fn)
+                    snap, switched = _ensure_inactive_before_drag(actuator, snap, cfg, step, snap_fn)
+                    if switched:
+                        plan = build_plan(snap, cfg, allow_delete_empty=allow_delete_empty)
+                        if plan.already_aligned:
+                            return finish("restored", steps_executed, "aligned", True)
+                        if not plan.steps:
+                            detail = "; ".join(plan.warnings) or plan.reason
+                            return finish(plan.reason, steps_executed, detail, False)
+                        step = plan.steps[0]
+
                     before_sig = _topology_signature(snap)
                     _dispatch_step(actuator, snap, step)
-                    settle_fn(0.35 if consecutive_misses == 0 else 0.55)
+                    sleep_fn(0.35 if consecutive_misses == 0 else 0.55)
 
-                    snap = snapshot_fn()
+                    snap = snap_fn()
                     after_sig = _topology_signature(snap)
                     if after_sig != before_sig:
                         steps_executed += 1
@@ -276,3 +367,11 @@ def reconcile(
                 return finish("max_steps", steps_executed, f"reached max_steps={max_steps}", False)
         except UserAbortError as exc:
             return finish("aborted", steps_executed, str(exc), False)
+        except (
+            MacOSFrameworkUnavailableError,
+            RuntimeError,
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+        ) as exc:
+            return finish("error", steps_executed, str(exc), False)

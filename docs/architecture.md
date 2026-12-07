@@ -43,13 +43,13 @@ With System Integrity Protection (SIP) enabled, macOS provides no public API to 
                                      v
 +-------------------------------------------------------------------------+
 | Closed-loop Mission Control actuator (mission_control.py, reconciler.py)|
-|  - Opens Mission Control once per restore; polls Dock's `mc` AXGroup    |
-|  - Reads exact thumbnail rects from `mc.display -> mc.spaces.list`      |
+|  - Opens pinned /System/Applications/Mission Control.app; polls `mc` AX |
+|  - Requires exact AX thumbnail counts from `mc.display -> mc.spaces.list` |
 |  - Switches away from an active Space natively via Dock if it must move |
 |  - Routes cross-display drags across the shared display overlap seam    |
 |  - Targets past far thumbnail edges or adjacent gaps for reorders       |
 |  - Re-queries SLSCopyManagedDisplaySpaces() after every step            |
-|  - Aborts immediately on Esc, cursor motion (>45 px), or DISABLED flag  |
+|  - Fails closed on untrusted AX, screen lock, missing AX, or Esc/motion |
 +-------------------------------------------------------------------------+
 ```
 
@@ -94,6 +94,8 @@ macOS Mission Control resists dragging a display's currently active Space. The t
 1. **Planner tie-breaking (`planner.py`):** Among equally short LIS reorderings, the planner keeps the display's active Space stationary and drags inactive neighbors around it.
 2. **Native Dock pre-switch (`mission_control.py`, `reconciler.py`):** If an active Space must move (for example, transferring across displays), the actuator switches that display to an alternate staying Desktop via a native Dock thumbnail click before dragging, avoiding private window-server Space-switch APIs that can orphan windows under SIP.
 
-### TCC Accessibility trust and passive hotkeys
+### TCC Accessibility trust, LaunchAgent isolation, and passive hotkeys
 
-macOS binds Accessibility (`TCC`) grants to signed `.app` bundle identities rather than raw interpreter symlinks. `cli.py` locates the host's `Python.app` bundle dynamically (`detect_python_app()`) so both the `Aqua` LaunchAgent (`ppid=1`) and interactive CLI restores (`open -g -W -n -a Python.app`) execute with stable bundle attribution. Global hotkeys use `kCGEventTapOptionListenOnly` (passive listen-only), so keyboard input can never be stalled or dropped by the daemon.
+macOS binds Accessibility (`TCC`) grants to signed `.app` bundle identities rather than raw interpreter symlinks. `cli.py` locates the host's `Python.app` bundle dynamically (`detect_python_app()`, ranking `/Library/Frameworks` above Homebrew/local) and validates install directory ownership and permissions before writing the `Aqua` LaunchAgent plist (`python -I`, `PYTHONNOUSERSITE=1`, `PATH=/usr/bin:/bin`, `Umask=63`). Both the LaunchAgent and interactive CLI restores (`open -g -W -n -a Python.app --args -I ...`) execute with stable bundle attribution.
+
+`macos_api.py` loads CoreFoundation, CoreGraphics, ColorSync, ApplicationServices, and private SkyLight frameworks lazily on demand, uses an isolated `kCGEventSourceStatePrivate` source with explicit modifier flag resets for synthetic mouse/key events, and fails closed across screen-lock and window-counting checks. Global hotkeys use `kCGEventTapOptionListenOnly` (passive listen-only), so keyboard input can never be stalled or dropped by the daemon, while `Esc` triggers an immediate lock-free abort event during active Mission Control runs.

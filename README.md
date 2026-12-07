@@ -14,7 +14,7 @@ If you move a MacBook between undocked mode, a home monitor, and different offic
 - **Preserves native macOS Spaces:** Keeps native Mission Control desktops, trackpad swipe gestures, multi-window browser separation (for example, multiple Chrome windows on different desktops), and multi-app window groupings intact.
 - **Two-role layout (`builtin` and `external`):** Maps your Space UUIDs to display roles rather than monitor hardware IDs, so *any* connected external monitor receives your external desktops in exact order automatically.
 - **Auto-persists intentional changes:** During a steady 2-display session, if you manually reorder Spaces, move a Space between monitors, or add/remove a Space, the updated layout auto-saves (with a 5-snapshot undo history) so it carries over to the next monitor you plug into.
-- **Cleans up auto-created blank Spaces:** When macOS spawns a fresh empty Space on a newly seen external monitor, it is closed only after verifying it contains `0` user windows (configurable). Spaces with open windows and fullscreen app Spaces are never deleted or modified.
+- **Cleans up auto-created blank Spaces:** When macOS spawns a fresh empty Space on a newly seen external monitor, it is closed only after fail-closed verification that it contains `0` user windows and its exact Dock Accessibility close button is located (configurable). Spaces with open windows, unverified window counts, and fullscreen app Spaces are never deleted or modified.
 - **Zero dependencies & SIP-friendly:** Uses Python 3 standard library plus `ctypes` bindings to built-in macOS frameworks. No Homebrew, no `pip install`, and SIP stays enabled.
 
 ## Requirements
@@ -154,7 +154,7 @@ Four independent layers let you stop automation or remove the tool immediately:
    ./bin/spaces-sync uninstall
    # Raw fallback:
    launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.macos-space-reconciler.agent.plist 2>/dev/null
-   pkill -f '(space[-_]reconciler|spaces-sync).*watch'
+   pkill -u "$(id -u)" -f 'spaces-sync[[:space:]]+watch$'
    ```
 4. **OS-level GUI kill switch (no terminal required):** Toggle **OFF** `Python` in *System Settings > Privacy & Security > Accessibility* to revoke all Accessibility and synthetic input permissions immediately.
 
@@ -166,6 +166,7 @@ Four independent layers let you stop automation or remove the tool immediately:
 ## Known limitations
 
 - **Two-display scope (`1` built-in + `1` external only):** v1 only reconciles a built-in MacBook display paired with a single external monitor. Setups with `1` active display (undocked or clamshell with 1 external), `>=3` active displays (laptop + 2+ externals), or clamshell mode with `2+` external displays (`0` built-in) are not supported and safely no-op without touching Mission Control or modifying `layout.json`.
+- **Fail-closed safety and LaunchAgent isolation:** The LaunchAgent runs Python in isolated mode (`-I`, `PYTHONNOUSERSITE=1`, restricted `PATH=/usr/bin:/bin`, `Umask=077`) with private `0700`/`0600` config and log directories. Automation fails closed if Accessibility trust is absent, the screen/display is locked or asleep, Dock AX geometry does not match live Spaces, or window enumeration fails.
 - **Visual Mission Control flash:** Because macOS provides no public API to move native Spaces with SIP enabled, out-of-order restores briefly open Mission Control (~2–4 s) to drag Space thumbnails. When Spaces already match `layout.json`, reconciliation finishes in `<50 ms` without opening Mission Control.
 - **Private read-only API caveat:** Space UUID discovery uses read-only calls into macOS's `SkyLight` framework (`SLSCopyManagedDisplaySpaces` and `SLSCopySpacesForWindows`). Future major macOS releases can change private frameworks or Mission Control Accessibility structures.
 

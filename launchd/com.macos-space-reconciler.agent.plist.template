@@ -11,9 +11,23 @@
   <key>ProgramArguments</key>
   <array>
     <string>__PYTHON_BIN__</string>
+    <string>-I</string>
     <string>__INSTALL_DIR__/bin/spaces-sync</string>
     <string>watch</string>
   </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONNOUSERSITE</key>
+    <string>1</string>
+    <key>PYTHONDONTWRITEBYTECODE</key>
+    <string>1</string>
+    <key>PATH</key>
+    <string>/usr/bin:/bin</string>
+  </dict>
+
+  <key>Umask</key>
+  <integer>63</integer>
 
   <key>RunAtLoad</key>
   <true/>

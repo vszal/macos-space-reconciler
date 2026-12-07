@@ -12,6 +12,7 @@ from space_reconciler.macos_api import is_screen_locked, seconds_since_user_inpu
 from space_reconciler.state import Rect, capture_snapshot, compute_seam_waypoint
 
 
+@unittest.skipUnless(sys.platform == "darwin", "requires macOS")
 class SmokeMacOSTest(unittest.TestCase):
     """Read-only tests against live macOS CoreGraphics/SkyLight APIs and geometry helpers."""
 
@@ -28,7 +29,8 @@ class SmokeMacOSTest(unittest.TestCase):
             for sp in disp.spaces:
                 self.assertGreater(sp.space_id, 0)
                 self.assertTrue(sp.uuid)
-                self.assertGreaterEqual(sp.user_window_count, 0)
+                if sp.user_window_count is not None:
+                    self.assertGreaterEqual(sp.user_window_count, 0)
 
     def test_session_and_idle_queries(self) -> None:
         locked = is_screen_locked()

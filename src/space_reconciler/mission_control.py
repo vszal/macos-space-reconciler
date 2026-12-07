@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import math
+import os
 import subprocess
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from .config import is_disabled
 from .macos_api import (
+    KEY_ESCAPE,
     ax_dump_tree,
     get_cursor_location,
+    is_accessibility_trusted,
     is_key_down,
+    is_screen_locked,
     kCGEventLeftMouseDown,
     kCGEventLeftMouseDragged,
     kCGEventLeftMouseUp,
@@ -22,11 +28,11 @@ from .macos_api import (
 )
 from .state import DisplayState, Rect, capture_snapshot, compute_seam_waypoint
 
-KEY_ESCAPE = 53
+MISSION_CONTROL_APP_PATH = "/System/Applications/Mission Control.app"
 
 
 class UserAbortError(RuntimeError):
-    """Raised when user input (Esc or cursor motion) or DISABLED sentinel interrupts actuation."""
+    """Raised when user input (Esc or cursor motion), lock, or DISABLED interrupts actuation."""
 
 
 @dataclass(frozen=True)
@@ -38,16 +44,24 @@ class SpacesBarLayout:
 
 
 def pgrep_pids(name: str) -> list[int]:
-    """Return running process IDs matching exact process name."""
-    proc = subprocess.run(
-        ["/usr/bin/pgrep", "-x", name],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    """Return running process IDs owned by the current UID matching exact process name."""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pgrep", "-u", str(os.getuid()), "-x", name],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
     if proc.returncode != 0:
         return []
     return [int(line.strip()) for line in proc.stdout.splitlines() if line.strip().isdigit()]
+
+
+def _launch_mission_control() -> None:
+    subprocess.run(["/usr/bin/open", MISSION_CONTROL_APP_PATH], timeout=5.0, check=True)
 
 
 def is_mission_control_open() -> bool:
@@ -142,21 +156,6 @@ def _dock_ax_trees(max_depth: int = 8) -> list[dict[str, Any]]:
     return trees
 
 
-def _fallback_thumbnail_rect(disp: DisplayState, idx: int) -> Rect:
-    count = max(len(disp.spaces), 1)
-    thumb_w = 160.0
-    thumb_h = 90.0
-    gap = 20.0
-    total_w = count * thumb_w + (count - 1) * gap
-    start_x = disp.bounds.center_x - total_w / 2.0
-    return Rect(
-        x=start_x + idx * (thumb_w + gap),
-        y=disp.bounds.y + 37.0,
-        width=thumb_w,
-        height=thumb_h,
-    )
-
-
 def _clamp_x(x: float, bar: Rect | None, bounds: Rect) -> float:
     container = bar if bar is not None else bounds
     lo = container.x + 8.0
@@ -193,14 +192,24 @@ def compute_reorder_drop_x(
     return _clamp_x(raw_x, spaces_bar, bounds)
 
 
-def _check_user_abort(expected_cursor: tuple[float, float]) -> None:
+def _check_user_abort(
+    expected_cursor: tuple[float, float] | None,
+    *,
+    abort_event: threading.Event | None = None,
+    is_locked_fn: Callable[[], bool] | None = None,
+) -> None:
     if is_disabled():
         raise UserAbortError("Emergency DISABLED sentinel detected")
+    if abort_event is not None and abort_event.is_set():
+        raise UserAbortError("Abort event signaled during Mission Control actuation")
     if is_key_down(KEY_ESCAPE):
         raise UserAbortError("Escape key pressed during Mission Control actuation")
-    cur_x, cur_y = get_cursor_location()
-    if math.hypot(cur_x - expected_cursor[0], cur_y - expected_cursor[1]) > 45.0:
-        raise UserAbortError("User cursor movement detected during Mission Control actuation")
+    if is_locked_fn is not None and is_locked_fn():
+        raise UserAbortError("Screen locked during Mission Control actuation")
+    if expected_cursor is not None:
+        cur_x, cur_y = get_cursor_location()
+        if math.hypot(cur_x - expected_cursor[0], cur_y - expected_cursor[1]) > 45.0:
+            raise UserAbortError("User cursor movement detected during Mission Control actuation")
 
 
 def _find_close_button_via_ax(thumb_rect: Rect) -> tuple[float, float] | None:
@@ -212,6 +221,17 @@ def _find_close_button_via_ax(thumb_rect: Rect) -> tuple[float, float] | None:
         ident = str(node.get("identifier") or "").lower()
         desc = str(node.get("description") or node.get("title") or "").lower()
         rect = _node_to_rect(node)
+        is_close_label = (
+            "close" in ident
+            or "delete" in ident
+            or "remove" in desc
+            or "close" in desc
+        )
+        is_upper_left_badge = (
+            rect is not None
+            and rect.x <= thumb_rect.x + 30.0
+            and rect.y <= thumb_rect.y + 30.0
+        )
         if (
             role == "AXButton"
             and rect is not None
@@ -219,7 +239,7 @@ def _find_close_button_via_ax(thumb_rect: Rect) -> tuple[float, float] | None:
             and rect.height <= 40.0
             and thumb_rect.x - 16.0 <= rect.center_x <= thumb_rect.right + 16.0
             and thumb_rect.y - 16.0 <= rect.center_y <= thumb_rect.bottom + 16.0
-            and ("close" in ident or "delete" in ident or "remove" in desc or "close" in desc or rect.x <= thumb_rect.x + 30.0)
+            and (is_close_label or is_upper_left_badge)
         ):
             return (rect.center_x, rect.center_y)
         for child in node.get("children") or []:
@@ -239,36 +259,114 @@ def _find_close_button_via_ax(thumb_rect: Rect) -> tuple[float, float] | None:
 class MissionControlSession:
     """Context manager keeping Mission Control open across consecutive Space operations."""
 
-    def __init__(self, displays: list[DisplayState], *, open_delay: float = 0.30) -> None:
+    def __init__(
+        self,
+        displays: list[DisplayState],
+        *,
+        open_delay: float = 0.30,
+        abort_event: threading.Event | None = None,
+        is_locked_fn: Callable[[], bool] | None = None,
+        is_trusted_fn: Callable[[], bool] | None = None,
+    ) -> None:
         self._displays = list(displays)
         self._open_delay = open_delay
-        self._entered = False
+        self._abort_event = abort_event
+        self._is_locked_fn = is_locked_fn if is_locked_fn is not None else is_screen_locked
+        self._is_trusted_fn = (
+            is_trusted_fn
+            if is_trusted_fn is not None
+            else (lambda: is_accessibility_trusted(prompt=False))
+        )
+        self._last_lock_check_mono: float = 0.0
 
-    def __enter__(self) -> MissionControlSession:
-        if is_disabled():
-            raise UserAbortError("Emergency DISABLED sentinel is active")
-        if not is_mission_control_open():
-            subprocess.run(["/usr/bin/open", "-a", "Mission Control"], check=True)
-        if not wait_for_mission_control(True, timeout=2.5):
-            raise RuntimeError("Mission Control failed to open within timeout")
-        time.sleep(self._open_delay)
-        for disp in self._displays:
-            post_mouse_event(kCGEventMouseMoved, disp.bounds.center_x, disp.bounds.y + 4.0)
-            time.sleep(0.25)
-        self._entered = True
-        return self
+    def _sleep_checked(
+        self,
+        seconds: float,
+        expected_cursor: tuple[float, float] | None = None,
+    ) -> None:
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            now = time.monotonic()
+            check_lock = (now - self._last_lock_check_mono) >= 0.25
+            if check_lock:
+                self._last_lock_check_mono = now
+            _check_user_abort(
+                expected_cursor,
+                abort_event=self._abort_event,
+                is_locked_fn=self._is_locked_fn if check_lock else None,
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            chunk = min(0.02, remaining)
+            before_sleep = time.monotonic()
+            time.sleep(chunk)
+            actual_slept = time.monotonic() - before_sleep
+            if actual_slept < chunk * 0.25:
+                deadline -= chunk
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if is_mission_control_open():
-            post_key_event(KEY_ESCAPE, True)
-            time.sleep(0.03)
-            post_key_event(KEY_ESCAPE, False)
-            wait_for_mission_control(False, timeout=2.0)
-        self._entered = False
+    def _assert_actuation_ready(self, *, require_mc_open: bool = True) -> None:
+        self._last_lock_check_mono = time.monotonic()
+        _check_user_abort(
+            None,
+            abort_event=self._abort_event,
+            is_locked_fn=self._is_locked_fn,
+        )
+        if not self._is_trusted_fn():
+            raise RuntimeError("Accessibility permission is not granted")
+        if require_mc_open and not is_mission_control_open():
+            raise UserAbortError("Mission Control closed during actuation")
 
     def _hover_top(self, bounds: Rect) -> None:
-        post_mouse_event(kCGEventMouseMoved, bounds.center_x, bounds.y + 4.0)
-        time.sleep(0.22)
+        pt = (bounds.center_x, bounds.y + 4.0)
+        post_mouse_event(kCGEventMouseMoved, pt[0], pt[1])
+        self._sleep_checked(0.22, pt)
+
+    def _require_display_layout(self, disp: DisplayState) -> SpacesBarLayout:
+        self._assert_actuation_ready(require_mc_open=True)
+        trees = _dock_ax_trees()
+        layout = find_spaces_bar_and_thumbnails(trees, disp.bounds)
+        if len(layout.thumbnails) != len(disp.spaces):
+            self._hover_top(disp.bounds)
+            self._assert_actuation_ready(require_mc_open=True)
+            trees = _dock_ax_trees()
+            layout = find_spaces_bar_and_thumbnails(trees, disp.bounds)
+        if not layout.thumbnails or len(layout.thumbnails) != len(disp.spaces):
+            raise RuntimeError(
+                f"Mission Control AX thumbnails unavailable or count mismatch for {disp.role} "
+                f"(expected {len(disp.spaces)}, found {len(layout.thumbnails)})"
+            )
+        return layout
+
+    def __enter__(self) -> MissionControlSession:
+        self._assert_actuation_ready(require_mc_open=False)
+        if not is_mission_control_open():
+            _launch_mission_control()
+        try:
+            if not wait_for_mission_control(True, timeout=2.5):
+                raise RuntimeError("Mission Control failed to open within timeout")
+            self._sleep_checked(self._open_delay)
+            for disp in self._displays:
+                self._assert_actuation_ready(require_mc_open=True)
+                pt = (disp.bounds.center_x, disp.bounds.y + 4.0)
+                post_mouse_event(kCGEventMouseMoved, pt[0], pt[1])
+                self._sleep_checked(0.25, pt)
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._is_trusted_fn() and is_mission_control_open():
+            key_down_sent = False
+            try:
+                post_key_event(KEY_ESCAPE, True)
+                key_down_sent = True
+                time.sleep(0.03)
+            finally:
+                if key_down_sent:
+                    post_key_event(KEY_ESCAPE, False)
+            wait_for_mission_control(False, timeout=2.0)
 
     def _drag_segments(
         self,
@@ -280,18 +378,29 @@ class MissionControlSession:
         """Execute mouseDown at first point and interpolate through subsequent waypoints."""
         start_pt = segments[0][0]
         post_mouse_event(kCGEventMouseMoved, start_pt[0], start_pt[1])
-        time.sleep(0.14)
-        post_mouse_event(kCGEventLeftMouseDown, start_pt[0], start_pt[1], click_state=1)
-        time.sleep(down_hold)
+        self._sleep_checked(0.14, start_pt)
+        self._assert_actuation_ready(require_mc_open=True)
+        _check_user_abort(
+            start_pt,
+            abort_event=self._abort_event,
+            is_locked_fn=self._is_locked_fn,
+        )
 
         last_pt = start_pt
+        mouse_down = False
         try:
+            post_mouse_event(kCGEventLeftMouseDown, start_pt[0], start_pt[1], click_state=1)
+            mouse_down = True
+            self._sleep_checked(down_hold, start_pt)
+
             for target_pt, steps, post_pause in segments[1:]:
                 p0 = last_pt
                 prev_x, prev_y = p0
                 for step in range(1, steps + 1):
-                    if step > 1:
-                        _check_user_abort((prev_x, prev_y))
+                    _check_user_abort(
+                        (prev_x, prev_y),
+                        abort_event=self._abort_event,
+                    )
                     t = step / steps
                     nx = p0[0] + (target_pt[0] - p0[0]) * t
                     ny = p0[1] + (target_pt[1] - p0[1]) * t
@@ -304,80 +413,93 @@ class MissionControlSession:
                     )
                     prev_x, prev_y = nx, ny
                     last_pt = (nx, ny)
-                    time.sleep(step_sleep)
+                    self._sleep_checked(step_sleep, last_pt)
                 if post_pause > 0.0:
-                    time.sleep(post_pause)
-            post_mouse_event(kCGEventLeftMouseUp, last_pt[0], last_pt[1], click_state=1)
-        except UserAbortError:
-            post_mouse_event(kCGEventLeftMouseUp, last_pt[0], last_pt[1], click_state=1)
-            raise
+                    self._sleep_checked(post_pause, last_pt)
+        finally:
+            if mouse_down:
+                post_mouse_event(kCGEventLeftMouseUp, last_pt[0], last_pt[1], click_state=1)
 
     def activate_space(self, disp: DisplayState, idx: int) -> None:
         """Switch disp to Space idx natively via Dock thumbnail click, then reopen Mission Control."""
-        trees = _dock_ax_trees()
-        layout = find_spaces_bar_and_thumbnails(trees, disp.bounds)
-        if not layout.thumbnails:
-            self._hover_top(disp.bounds)
-            trees = _dock_ax_trees()
-            layout = find_spaces_bar_and_thumbnails(trees, disp.bounds)
-        target_rect = (
-            layout.thumbnails[idx]
-            if len(layout.thumbnails) > idx
-            else _fallback_thumbnail_rect(disp, idx)
-        )
+        if idx < 0 or idx >= len(disp.spaces):
+            raise ValueError(f"Invalid space index {idx} for {disp.role} ({len(disp.spaces)} spaces)")
+        layout = self._require_display_layout(disp)
+        target_rect = layout.thumbnails[idx]
         click_pt = (target_rect.center_x, target_rect.center_y)
         post_mouse_event(kCGEventMouseMoved, click_pt[0], click_pt[1])
-        time.sleep(0.12)
-        _check_user_abort(click_pt)
-        post_mouse_event(kCGEventLeftMouseDown, click_pt[0], click_pt[1], click_state=1)
-        time.sleep(0.05)
-        post_mouse_event(kCGEventLeftMouseUp, click_pt[0], click_pt[1], click_state=1)
-        wait_for_mission_control(False, timeout=2.5)
-        time.sleep(0.25)
+        self._sleep_checked(0.12, click_pt)
+        self._assert_actuation_ready(require_mc_open=True)
+        _check_user_abort(
+            click_pt,
+            abort_event=self._abort_event,
+            is_locked_fn=self._is_locked_fn,
+        )
 
-        if is_disabled():
-            raise UserAbortError("Emergency DISABLED sentinel is active")
+        mouse_down = False
+        try:
+            post_mouse_event(kCGEventLeftMouseDown, click_pt[0], click_pt[1], click_state=1)
+            mouse_down = True
+            time.sleep(0.05)
+        finally:
+            if mouse_down:
+                post_mouse_event(kCGEventLeftMouseUp, click_pt[0], click_pt[1], click_state=1)
+
+        wait_for_mission_control(False, timeout=2.5)
+        self._sleep_checked(0.25)
+
+        self._assert_actuation_ready(require_mc_open=False)
         if not is_mission_control_open():
-            subprocess.run(["/usr/bin/open", "-a", "Mission Control"], check=True)
+            _launch_mission_control()
         if not wait_for_mission_control(True, timeout=2.5):
             raise RuntimeError("Mission Control failed to reopen after activating alternate Space")
-        time.sleep(self._open_delay)
+        self._sleep_checked(self._open_delay)
         for d in self._displays:
-            post_mouse_event(kCGEventMouseMoved, d.bounds.center_x, d.bounds.y + 4.0)
-            time.sleep(0.22)
+            self._assert_actuation_ready(require_mc_open=True)
+            self._hover_top(d.bounds)
 
     def move_space_to_display(self, src_disp: DisplayState, src_idx: int, dst_disp: DisplayState) -> None:
         """Drag Space thumbnail src_idx from src_disp across the shared seam onto dst_disp."""
+        if src_idx < 0 or src_idx >= len(src_disp.spaces):
+            raise ValueError(
+                f"Invalid source space index {src_idx} for {src_disp.role} ({len(src_disp.spaces)} spaces)"
+            )
+        self._assert_actuation_ready(require_mc_open=True)
+
         trees = _dock_ax_trees()
         src_layout = find_spaces_bar_and_thumbnails(trees, src_disp.bounds)
         dst_layout = find_spaces_bar_and_thumbnails(trees, dst_disp.bounds)
 
         hovered = False
-        if not src_layout.thumbnails:
+        if len(src_layout.thumbnails) != len(src_disp.spaces):
             self._hover_top(src_disp.bounds)
             hovered = True
-        if not dst_layout.thumbnails:
+        if len(dst_layout.thumbnails) != len(dst_disp.spaces):
             self._hover_top(dst_disp.bounds)
             hovered = True
         if hovered:
+            self._assert_actuation_ready(require_mc_open=True)
             trees = _dock_ax_trees()
             src_layout = find_spaces_bar_and_thumbnails(trees, src_disp.bounds)
             dst_layout = find_spaces_bar_and_thumbnails(trees, dst_disp.bounds)
 
-        src_rect = (
-            src_layout.thumbnails[src_idx]
-            if len(src_layout.thumbnails) > src_idx
-            else _fallback_thumbnail_rect(src_disp, src_idx)
-        )
+        if not src_layout.thumbnails or len(src_layout.thumbnails) != len(src_disp.spaces):
+            raise RuntimeError(
+                f"Mission Control AX thumbnails unavailable or mismatch for {src_disp.role} "
+                f"(expected {len(src_disp.spaces)}, found {len(src_layout.thumbnails)})"
+            )
+        if not dst_layout.thumbnails or len(dst_layout.thumbnails) != len(dst_disp.spaces):
+            raise RuntimeError(
+                f"Mission Control AX thumbnails unavailable or mismatch for {dst_disp.role} "
+                f"(expected {len(dst_disp.spaces)}, found {len(dst_layout.thumbnails)})"
+            )
+
+        src_rect = src_layout.thumbnails[src_idx]
         src_pt = (src_rect.center_x, src_rect.center_y)
 
-        if dst_layout.thumbnails:
-            last = dst_layout.thumbnails[-1]
-            dst_x = _clamp_x(last.right + 40.0, dst_layout.spaces_bar, dst_disp.bounds)
-            dst_y = last.center_y
-        else:
-            dst_x = _clamp_x(dst_disp.bounds.center_x + 120.0, dst_layout.spaces_bar, dst_disp.bounds)
-            dst_y = dst_disp.bounds.y + 82.0
+        last = dst_layout.thumbnails[-1]
+        dst_x = _clamp_x(last.right + 40.0, dst_layout.spaces_bar, dst_disp.bounds)
+        dst_y = last.center_y
         dst_pt = (dst_x, dst_y)
 
         waypoint = compute_seam_waypoint(src_disp.bounds, dst_disp.bounds)
@@ -393,20 +515,14 @@ class MissionControlSession:
 
     def reorder_space_on_display(self, disp: DisplayState, src_idx: int, dst_idx: int) -> None:
         """Drag Space thumbnail from src_idx to dst_idx within the same display."""
+        if src_idx < 0 or dst_idx < 0 or src_idx >= len(disp.spaces) or dst_idx >= len(disp.spaces):
+            raise ValueError(
+                f"Invalid reorder indices ({src_idx}->{dst_idx}) for {disp.role} ({len(disp.spaces)} spaces)"
+            )
         if src_idx == dst_idx:
             return
-        trees = _dock_ax_trees()
-        layout = find_spaces_bar_and_thumbnails(trees, disp.bounds)
-        if not layout.thumbnails:
-            self._hover_top(disp.bounds)
-            trees = _dock_ax_trees()
-            layout = find_spaces_bar_and_thumbnails(trees, disp.bounds)
-
-        if len(layout.thumbnails) > max(src_idx, dst_idx):
-            thumbs = layout.thumbnails
-        else:
-            thumbs = [_fallback_thumbnail_rect(disp, i) for i in range(max(len(disp.spaces), max(src_idx, dst_idx) + 1))]
-
+        layout = self._require_display_layout(disp)
+        thumbs = layout.thumbnails
         src_rect = thumbs[src_idx]
         dst_rect = thumbs[dst_idx]
         target_x = compute_reorder_drop_x(thumbs, src_idx, dst_idx, layout.spaces_bar, disp.bounds)
@@ -422,39 +538,57 @@ class MissionControlSession:
             step_sleep=0.018,
         )
 
-    def delete_empty_space(self, disp: DisplayState, idx: int) -> None:
-        """Re-verify Space at idx is empty and >1 Spaces remain, then click its close badge."""
+    def delete_empty_space(
+        self,
+        disp: DisplayState,
+        idx: int,
+        *,
+        expected_uuid: str | None = None,
+    ) -> None:
+        """Re-verify Space at idx is empty and >1 Desktop Spaces remain, then click its AX close badge."""
         live_snap = capture_snapshot()
         live_disp = next(
             (d for d in live_snap.displays if d.display_id == disp.display_id or d.role == disp.role),
             None,
         )
-        if live_disp is None or len(live_disp.spaces) <= 1 or idx < 0 or idx >= len(live_disp.spaces):
-            raise RuntimeError("Refusing delete_empty_space: invalid display/index or <=1 Space remaining")
+        if live_disp is None or idx < 0 or idx >= len(live_disp.spaces):
+            raise RuntimeError("Refusing delete_empty_space: invalid display or Space index")
+        desktop_count = sum(1 for s in live_disp.spaces if s.space_type == 0)
+        if desktop_count <= 1:
+            raise RuntimeError("Refusing delete_empty_space: <=1 Desktop Space remaining")
         target_sp = live_disp.spaces[idx]
-        if target_sp.space_type != 0 or target_sp.user_window_count != 0:
+        if expected_uuid is not None and target_sp.uuid.upper() != expected_uuid.upper():
+            raise RuntimeError(
+                f"Refusing delete_empty_space: Space index {idx} UUID {target_sp.uuid} != expected {expected_uuid}"
+            )
+        if target_sp.space_type != 0 or target_sp.user_window_count is None or target_sp.user_window_count != 0:
             raise RuntimeError(
                 f"Refusing delete_empty_space on {target_sp.uuid}: "
                 f"type={target_sp.space_type}, user_window_count={target_sp.user_window_count}"
             )
 
-        self._hover_top(live_disp.bounds)
-        trees = _dock_ax_trees()
-        layout = find_spaces_bar_and_thumbnails(trees, live_disp.bounds)
-        thumb_rect = (
-            layout.thumbnails[idx]
-            if len(layout.thumbnails) > idx
-            else _fallback_thumbnail_rect(live_disp, idx)
-        )
+        layout = self._require_display_layout(live_disp)
+        thumb_rect = layout.thumbnails[idx]
 
         # Hover thumbnail center to reveal the close badge.
-        post_mouse_event(kCGEventMouseMoved, thumb_rect.center_x, thumb_rect.center_y)
-        time.sleep(0.25)
-        _check_user_abort((thumb_rect.center_x, thumb_rect.center_y))
+        hover_pt = (thumb_rect.center_x, thumb_rect.center_y)
+        post_mouse_event(kCGEventMouseMoved, hover_pt[0], hover_pt[1])
+        self._sleep_checked(0.25, hover_pt)
+        self._assert_actuation_ready(require_mc_open=True)
 
-        close_pt = _find_close_button_via_ax(thumb_rect) or (thumb_rect.x + 2.0, thumb_rect.y + 2.0)
+        close_pt = _find_close_button_via_ax(thumb_rect)
+        if close_pt is None:
+            raise RuntimeError(f"Refusing delete_empty_space: AX close button not found for {target_sp.uuid}")
+
         post_mouse_event(kCGEventMouseMoved, close_pt[0], close_pt[1])
-        time.sleep(0.10)
-        post_mouse_event(kCGEventLeftMouseDown, close_pt[0], close_pt[1], click_state=1)
-        time.sleep(0.05)
-        post_mouse_event(kCGEventLeftMouseUp, close_pt[0], close_pt[1], click_state=1)
+        self._sleep_checked(0.10, close_pt)
+        self._assert_actuation_ready(require_mc_open=True)
+
+        mouse_down = False
+        try:
+            post_mouse_event(kCGEventLeftMouseDown, close_pt[0], close_pt[1], click_state=1)
+            mouse_down = True
+            time.sleep(0.05)
+        finally:
+            if mouse_down:
+                post_mouse_event(kCGEventLeftMouseUp, close_pt[0], close_pt[1], click_state=1)

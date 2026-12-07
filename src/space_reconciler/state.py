@@ -63,7 +63,7 @@ class SpaceState:
     uuid: str
     space_type: int
     is_current: bool
-    user_window_count: int
+    user_window_count: int | None
 
 
 @dataclass(frozen=True)
@@ -88,10 +88,13 @@ class SystemSnapshot:
     timestamp: float
 
 
-def _count_user_windows_by_space() -> dict[int, int]:
-    """Map ManagedSpaceID -> count of layer-0 user windows >= 50x50."""
+def _count_user_windows_by_space() -> dict[int, int] | None:
+    """Map ManagedSpaceID -> count of layer-0 user windows >= 50x50, or None on query failure."""
+    windows = copy_window_list_all()
+    if windows is None:
+        return None
     counts: dict[int, int] = {}
-    for win in copy_window_list_all():
+    for win in windows:
         if win.get("kCGWindowLayer") != 0:
             continue
         owner = str(win.get("kCGWindowOwnerName") or "")
@@ -107,7 +110,10 @@ def _count_user_windows_by_space() -> dict[int, int]:
         wid = win.get("kCGWindowNumber")
         if not isinstance(wid, int) or wid <= 0:
             continue
-        for sid in get_spaces_for_window(wid):
+        sids = get_spaces_for_window(wid)
+        if sids is None:
+            return None
+        for sid in sids:
             counts[sid] = counts.get(sid, 0) + 1
     return counts
 
@@ -157,7 +163,9 @@ def capture_topology_fast() -> (
         if managed is not None:
             for raw_space in managed.get("Spaces") or []:
                 if isinstance(raw_space, dict) and int(raw_space.get("type", 0)) == 0:
-                    desktop_by_role[role].append(str(raw_space.get("uuid") or "").upper())
+                    suuid = str(raw_space.get("uuid") or "").strip().upper()
+                    if suuid:
+                        desktop_by_role[role].append(suuid)
 
     builtin_count = sum(1 for r, _ in display_roles_and_uuids if r == "builtin")
     external_count = sum(1 for r, _ in display_roles_and_uuids if r == "external")
@@ -189,14 +197,17 @@ def capture_snapshot() -> SystemSnapshot:
             for raw_space in managed.get("Spaces") or []:
                 if not isinstance(raw_space, dict):
                     continue
+                suuid = str(raw_space.get("uuid") or "").strip().upper()
+                if not suuid:
+                    continue
                 sid = _extract_space_id(raw_space)
                 spaces.append(
                     SpaceState(
                         space_id=sid,
-                        uuid=str(raw_space.get("uuid") or "").upper(),
+                        uuid=suuid,
                         space_type=int(raw_space.get("type", 0)),
                         is_current=(sid == current_space_id),
-                        user_window_count=window_counts.get(sid, 0),
+                        user_window_count=None if window_counts is None else window_counts.get(sid, 0),
                     )
                 )
 
