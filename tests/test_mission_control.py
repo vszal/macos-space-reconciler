@@ -506,6 +506,329 @@ class MissionControlTest(unittest.TestCase):
         mouse_mock.assert_not_called()
         self.assertTrue(json.loads(drag_buf.getvalue())["plan"]["dry_run"])
 
+    def test_move_cursor_checked_tolerates_async_windowserver_lag_and_aborts_on_real_motion(self) -> None:
+        d = _disp()
+        sess = mc.MissionControlSession(
+            [d],
+            is_locked_fn=lambda: False,
+            is_trusted_fn=lambda: True,
+        )
+        fake_now = [100.0]
+        cursor = [(100.0, 500.0)]
+        pending_target: list[tuple[float, float, float] | None] = [None]
+
+        def fake_monotonic() -> float:
+            return fake_now[0]
+
+        def fake_post(_etype: int, x: float, y: float, **_kw: object) -> None:
+            # Simulate WindowServer taking 25 ms to deliver the async cursor warp.
+            pending_target[0] = (fake_now[0] + 0.025, x, y)
+
+        def fake_cursor() -> tuple[float, float]:
+            pend = pending_target[0]
+            if pend is not None and fake_now[0] >= pend[0]:
+                cursor[0] = (pend[1], pend[2])
+                pending_target[0] = None
+            return cursor[0]
+
+        def fake_sleep(dt: float) -> None:
+            fake_now[0] += dt
+
+        with (
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("space_reconciler.mission_control.time.sleep", side_effect=fake_sleep),
+            mock.patch("space_reconciler.mission_control.post_mouse_event", side_effect=fake_post),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", side_effect=fake_cursor),
+        ):
+            # Must NOT false-abort while WindowServer delivers the 1900 px jump over 25 ms.
+            sess._move_cursor_checked((849.0, -1436.0), 0.25)
+            self.assertEqual(cursor[0], (849.0, -1436.0))
+
+        # After arrival, real user motion >45 px away must still abort immediately.
+        fake_now[0] = 200.0
+        cursor[0] = (100.0, 500.0)
+        pending_target[0] = None
+
+        def fake_sleep_with_user_jerk(dt: float) -> None:
+            fake_now[0] += dt
+            if fake_now[0] >= 200.10:
+                cursor[0] = (960.0, -1436.0)
+                pending_target[0] = None
+
+        with (
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("space_reconciler.mission_control.time.sleep", side_effect=fake_sleep_with_user_jerk),
+            mock.patch("space_reconciler.mission_control.post_mouse_event", side_effect=fake_post),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", side_effect=fake_cursor),
+        ):
+            with self.assertRaises(mc.UserAbortError):
+                sess._move_cursor_checked((849.0, -1436.0), 0.25)
+
+    def test_drag_segments_tolerates_frame_lag_and_aborts_off_path(self) -> None:
+        d = _disp()
+        sess = mc.MissionControlSession(
+            [d],
+            is_locked_fn=lambda: False,
+            is_trusted_fn=lambda: True,
+        )
+        fake_now = [10.0]
+        queue: list[tuple[float, float, float]] = []
+        cursor = [(1137.0, -1367.0)]
+
+        def fake_monotonic() -> float:
+            return fake_now[0]
+
+        def fake_post(_etype: int, x: float, y: float, **_kw: object) -> None:
+            # 22 ms lag on 15 ms steps -> cursor trails 1-2 steps behind (>45 px on 76 px steps).
+            queue.append((fake_now[0] + 0.022, x, y))
+
+        def fake_cursor() -> tuple[float, float]:
+            while queue and fake_now[0] >= queue[0][0]:
+                _, cx, cy = queue.pop(0)
+                cursor[0] = (cx, cy)
+            return cursor[0]
+
+        def fake_sleep(dt: float) -> None:
+            fake_now[0] += dt
+
+        with (
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.is_mission_control_open", return_value=True),
+            mock.patch("space_reconciler.mission_control.time.monotonic", side_effect=fake_monotonic),
+            mock.patch("space_reconciler.mission_control.time.sleep", side_effect=fake_sleep),
+            mock.patch("space_reconciler.mission_control.post_mouse_event", side_effect=fake_post),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", side_effect=fake_cursor),
+        ):
+            sess._drag_segments(
+                [
+                    ((1137.0, -1367.0), 0, 0.0),
+                    ((864.0, 0.0), 18, 0.0),
+                    ((864.0, 91.0), 6, 0.12),
+                ]
+            )
+
+        # Perpendicular physical mouse pull >45 px off the drag line must still abort and release mouseUp.
+        posted: list[tuple[int, float, float]] = []
+        drag_count = 0
+
+        def post_and_track(etype: int, x: float, y: float, **_kw: object) -> None:
+            nonlocal drag_count
+            posted.append((etype, x, y))
+            if etype == mc.kCGEventLeftMouseDragged:
+                drag_count += 1
+
+        def cursor_pulls_off_path() -> tuple[float, float]:
+            if drag_count >= 3:
+                return (500.0, -500.0)
+            return (1137.0, -1367.0)
+
+        with (
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.is_mission_control_open", return_value=True),
+            mock.patch("space_reconciler.mission_control.time.sleep"),
+            mock.patch("space_reconciler.mission_control.post_mouse_event", side_effect=post_and_track),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", side_effect=cursor_pulls_off_path),
+        ):
+            with self.assertRaises(mc.UserAbortError):
+                sess._drag_segments([((1137.0, -1367.0), 0, 0.0), ((864.0, 0.0), 18, 0.0)])
+        self.assertTrue(any(p[0] == kCGEventLeftMouseUp for p in posted))
+
+    def test_point_to_segment_distance(self) -> None:
+        self.assertAlmostEqual(mc._point_to_segment_distance((5.0, 0.0), (0.0, 0.0), (10.0, 0.0)), 0.0)
+        self.assertAlmostEqual(mc._point_to_segment_distance((5.0, 4.0), (0.0, 0.0), (10.0, 0.0)), 4.0)
+        self.assertAlmostEqual(mc._point_to_segment_distance((-3.0, 4.0), (0.0, 0.0), (10.0, 0.0)), 5.0)
+        self.assertAlmostEqual(mc._point_to_segment_distance((13.0, 4.0), (0.0, 0.0), (10.0, 0.0)), 5.0)
+        self.assertAlmostEqual(mc._point_to_segment_distance((3.0, 4.0), (0.0, 0.0), (0.0, 0.0)), 5.0)
+        # Diagonal negative-Y segment matching external-above-builtin drag geometry.
+        self.assertAlmostEqual(
+            mc._point_to_segment_distance((1000.5, -683.5), (1137.0, -1367.0), (864.0, 0.0)),
+            0.0,
+            places=5,
+        )
+
+    def test_move_cursor_checked_aborts_on_stall_timeout_and_pre_arrival_motion(self) -> None:
+        d = _disp()
+        sess = mc.MissionControlSession(
+            [d],
+            is_locked_fn=lambda: False,
+            is_trusted_fn=lambda: True,
+        )
+        # Stall timeout even when time.sleep is mocked without mocking time.monotonic (skipped_sleep path).
+        with (
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.time.sleep"),
+            mock.patch("space_reconciler.mission_control.post_mouse_event"),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", return_value=(100.0, 500.0)),
+        ):
+            with self.assertRaises(mc.UserAbortError) as ctx:
+                sess._move_cursor_checked((849.0, -1436.0), 0.25)
+        self.assertIn("mode=point", str(ctx.exception))
+        self.assertIn("dist=", str(ctx.exception))
+        self.assertIn("cur=(100.0,500.0)", str(ctx.exception))
+        self.assertIn("expected=(849.0,-1436.0)", str(ctx.exception))
+
+        # Pre-arrival physical mouse jerk away from both origin and target aborts immediately.
+        fake_now = [300.0]
+        cursor = [(100.0, 500.0)]
+
+        def post_noop(_t: int, _x: float, _y: float, **_k: object) -> None:
+            cursor[0] = (300.0, 500.0)  # User pulled away from origin before warp arrived
+
+        with (
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("space_reconciler.mission_control.time.sleep", side_effect=lambda dt: fake_now.__setitem__(0, fake_now[0] + dt)),
+            mock.patch("space_reconciler.mission_control.post_mouse_event", side_effect=post_noop),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", side_effect=lambda: cursor[0]),
+        ):
+            with self.assertRaises(mc.UserAbortError) as ctx_pre:
+                sess._move_cursor_checked((849.0, -1436.0), 0.25)
+        self.assertIn("mode=origin", str(ctx_pre.exception))
+        self.assertIn("origin=(100.0,500.0)", str(ctx_pre.exception))
+
+    def test_delete_empty_space_aborts_if_close_warp_stalls(self) -> None:
+        d = _disp(
+            "external",
+            [SpaceState(1, "E1", 0, True, 0), SpaceState(2, "BLANK", 0, False, 0)],
+        )
+        snap = SystemSnapshot(displays=[d], timestamp=1.0)
+        tree_with_close = _ax_tree_for_display(d.bounds, 2, include_close=True)
+        sess = mc.MissionControlSession(
+            [d],
+            is_locked_fn=lambda: False,
+            is_trusted_fn=lambda: True,
+        )
+        posted: list[tuple[int, float, float]] = []
+
+        def record(etype: int, x: float, y: float, **_k: object) -> None:
+            posted.append((etype, x, y))
+
+        # Cursor reaches hover_pt (480, 85), then stalls there and refuses to reach close_pt (411, 51).
+        with (
+            mock.patch("space_reconciler.mission_control.capture_snapshot", return_value=snap),
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", return_value=(480.0, 85.0)),
+            mock.patch("space_reconciler.mission_control.is_mission_control_open", return_value=True),
+            mock.patch("space_reconciler.mission_control._dock_ax_trees", return_value=tree_with_close),
+            mock.patch("space_reconciler.mission_control.post_mouse_event", side_effect=record),
+            mock.patch("space_reconciler.mission_control.time.sleep"),
+        ):
+            with self.assertRaises(mc.UserAbortError):
+                sess.delete_empty_space(d, 1, expected_uuid="BLANK")
+        self.assertFalse(any(p[0] == kCGEventLeftMouseDown for p in posted))
+
+    def test_drag_segments_aborts_on_backward_pull_and_stall(self) -> None:
+        d = _disp()
+        sess = mc.MissionControlSession(
+            [d],
+            is_locked_fn=lambda: False,
+            is_trusted_fn=lambda: True,
+        )
+        # Repro A: user pulls backward 120 px along a horizontal reorder drag.
+        fake_now = [10.0]
+        cursor = [(480.0, -1367.0)]
+        step_seen = [0]
+        posted: list[tuple[int, float, float]] = []
+
+        def post_with_backtrack(etype: int, x: float, y: float, **_k: object) -> None:
+            posted.append((etype, x, y))
+            if etype == mc.kCGEventLeftMouseDragged:
+                step_seen[0] += 1
+                if step_seen[0] < 12:
+                    cursor[0] = (x, y)
+                else:
+                    # User pulls backward along the exact drag axis.
+                    cursor[0] = (x - 120.0, y)
+            elif etype == mc.kCGEventMouseMoved:
+                cursor[0] = (x, y)
+
+        with (
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.is_mission_control_open", return_value=True),
+            mock.patch("space_reconciler.mission_control.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("space_reconciler.mission_control.time.sleep", side_effect=lambda dt: fake_now.__setitem__(0, fake_now[0] + dt)),
+            mock.patch("space_reconciler.mission_control.post_mouse_event", side_effect=post_with_backtrack),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", side_effect=lambda: cursor[0]),
+        ):
+            with self.assertRaises(mc.UserAbortError) as ctx_bt:
+                sess._drag_segments([((480.0, -1367.0), 0, 0.0), ((1260.0, -1367.0), 24, 0.35)])
+        self.assertIn("mode=backtrack", str(ctx_bt.exception))
+        self.assertTrue(any(p[0] == kCGEventLeftMouseUp for p in posted))
+
+        # Repro B: cursor completely stalls at p0 across a segment -> aborts once 120 ms trail advances >45 px.
+        fake_now[0] = 50.0
+        posted.clear()
+        with (
+            mock.patch("space_reconciler.mission_control.is_key_down", return_value=False),
+            mock.patch("space_reconciler.mission_control.is_mission_control_open", return_value=True),
+            mock.patch("space_reconciler.mission_control.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("space_reconciler.mission_control.time.sleep", side_effect=lambda dt: fake_now.__setitem__(0, fake_now[0] + dt)),
+            mock.patch("space_reconciler.mission_control.post_mouse_event", side_effect=lambda t, x, y, **_k: posted.append((t, x, y))),
+            mock.patch("space_reconciler.mission_control.get_cursor_location", return_value=(480.0, -1367.0)),
+        ):
+            with self.assertRaises(mc.UserAbortError) as ctx_stall:
+                sess._drag_segments([((480.0, -1367.0), 0, 0.0), ((1260.0, -1367.0), 24, 0.0)])
+        self.assertIn("mode=trail", str(ctx_stall.exception))
+        self.assertTrue(any(p[0] == kCGEventLeftMouseUp for p in posted))
+
+    def test_probe_execute_seam_drag_survives_22ms_corner_lag_and_aborts_on_lock(self) -> None:
+        fake_now = [100.0]
+        queue: list[tuple[float, float, float]] = []
+        cursor = [(1137.0, -1367.0)]
+        posted: list[tuple[int, float, float]] = []
+
+        def fake_post(etype: int, x: float, y: float, **_k: object) -> None:
+            posted.append((etype, x, y))
+            if etype in (mc.kCGEventMouseMoved, mc.kCGEventLeftMouseDragged):
+                queue.append((fake_now[0] + 0.022, x, y))
+
+        def fake_cursor() -> tuple[float, float]:
+            while queue and fake_now[0] >= queue[0][0]:
+                _, cx, cy = queue.pop(0)
+                cursor[0] = (cx, cy)
+            return cursor[0]
+
+        with (
+            mock.patch("space_reconciler.probe.is_disabled", return_value=False),
+            mock.patch("space_reconciler.probe.is_key_down", return_value=False),
+            mock.patch("space_reconciler.probe.is_screen_locked", return_value=False),
+            mock.patch("space_reconciler.probe.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("space_reconciler.probe.time.sleep", side_effect=lambda dt: fake_now.__setitem__(0, fake_now[0] + dt)),
+            mock.patch("space_reconciler.probe.post_mouse_event", side_effect=fake_post),
+            mock.patch("space_reconciler.probe.get_cursor_location", side_effect=fake_cursor),
+        ):
+            ok = probe._execute_seam_drag(
+                (1137.0, -1367.0),
+                (864.0, 0.0),
+                (1059.0, 91.0),
+                Rect(-431.0, -1440.0, 2560.0, 1440.0),
+                Rect(0.0, 0.0, 1728.0, 1117.0),
+            )
+        self.assertTrue(ok)
+        self.assertEqual([p for p in posted if p[0] == kCGEventLeftMouseUp], [(kCGEventLeftMouseUp, 1059.0, 91.0)])
+
+        # Screen lock during drag must abort cleanly and release LeftMouseUp.
+        posted_lock: list[tuple[int, float, float]] = []
+        with (
+            mock.patch("space_reconciler.probe.is_disabled", return_value=False),
+            mock.patch("space_reconciler.probe.is_key_down", return_value=False),
+            mock.patch("space_reconciler.probe.is_screen_locked", return_value=True),
+            mock.patch("space_reconciler.probe.post_mouse_event", side_effect=lambda t, x, y, **_k: posted_lock.append((t, x, y))),
+            mock.patch("space_reconciler.probe.get_cursor_location", return_value=(1137.0, -1367.0)),
+            mock.patch("space_reconciler.probe.time.sleep"),
+        ):
+            ok_locked = probe._execute_seam_drag(
+                (1137.0, -1367.0),
+                (864.0, 0.0),
+                (1059.0, 91.0),
+                Rect(-431.0, -1440.0, 2560.0, 1440.0),
+                Rect(0.0, 0.0, 1728.0, 1117.0),
+            )
+        self.assertFalse(ok_locked)
+        self.assertFalse(any(p[0] == kCGEventLeftMouseDown for p in posted_lock))
+
 
 if __name__ == "__main__":
     unittest.main()

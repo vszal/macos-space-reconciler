@@ -30,6 +30,7 @@ from .macos_api import (
     post_mouse_event,
     seconds_since_user_input,
 )
+from .mission_control import _DragTrail, _SETTLE_GRACE_SECONDS, _USER_ABORT_RADIUS_PX
 from .state import DisplayState, Rect, SystemSnapshot, capture_snapshot, compute_seam_waypoint
 
 MISSION_CONTROL_APP_PATH = "/System/Applications/Mission Control.app"
@@ -171,6 +172,8 @@ def _wait_for_mission_control(expected_open: bool, timeout: float = 2.5) -> bool
 
 
 def _open_mission_control(delay: float, hover_displays: list[DisplayState] | None = None) -> None:
+    if is_disabled() or is_screen_locked():
+        raise RuntimeError("Aborting Mission Control open: disabled or screen locked")
     if not _is_mission_control_open():
         subprocess.run(["/usr/bin/open", MISSION_CONTROL_APP_PATH], timeout=5.0, check=True)
     if not _wait_for_mission_control(True, timeout=max(2.5, delay)):
@@ -178,6 +181,8 @@ def _open_mission_control(delay: float, hover_displays: list[DisplayState] | Non
     time.sleep(0.35)
     if hover_displays:
         for disp in hover_displays:
+            if is_disabled() or is_key_down(KEY_ESCAPE) or is_screen_locked():
+                raise RuntimeError("Mission Control hover aborted by user or lock")
             post_mouse_event(
                 kCGEventMouseMoved,
                 disp.bounds.center_x,
@@ -373,22 +378,66 @@ def _execute_seam_drag(
     dst_bounds: Rect,
 ) -> bool:
     """Perform an interpolated drag across displays, returning False on user-input abort."""
+    last_lock_check = [0.0]
 
-    def user_interrupted(expected: tuple[float, float]) -> bool:
+    def user_interrupted(
+        expected: tuple[float, float],
+        *,
+        trail: _DragTrail | None = None,
+        trail_now: float | None = None,
+        check_lock: bool = False,
+    ) -> bool:
         if is_disabled():
             return True
         if is_key_down(KEY_ESCAPE):
             return True
-        cur_x, cur_y = get_cursor_location()
-        return math.hypot(cur_x - expected[0], cur_y - expected[1]) > 45.0
+        if check_lock:
+            now_m = time.monotonic()
+            if (now_m - last_lock_check[0]) >= 0.25:
+                last_lock_check[0] = now_m
+                if is_screen_locked():
+                    return True
+        cur = get_cursor_location()
+        if trail is not None:
+            t_now = time.monotonic() if trail_now is None else trail_now
+            if trail.distance_to_trail(cur, t_now) > _USER_ABORT_RADIUS_PX:
+                return True
+            if trail.backtrack_distance(cur) > _USER_ABORT_RADIUS_PX:
+                return True
+            return False
+        return math.hypot(cur[0] - expected[0], cur[1] - expected[1]) > _USER_ABORT_RADIUS_PX
 
     last_pt = src_pt
+    trail_clock = [time.monotonic()]
+    trail = _DragTrail(src_pt, trail_clock[0], window_seconds=_SETTLE_GRACE_SECONDS)
+
+    def sleep_step(seconds: float) -> None:
+        t0 = time.monotonic()
+        time.sleep(seconds)
+        actual = time.monotonic() - t0
+        trail_clock[0] += seconds if actual < seconds * 0.25 else actual
+
+    def sleep_monitored(seconds: float, expected: tuple[float, float], *, use_trail: bool = False) -> bool:
+        remaining = max(0.0, float(seconds))
+        while remaining > 0.0:
+            chunk = min(0.025, remaining)
+            sleep_step(chunk)
+            remaining -= chunk
+            if user_interrupted(
+                expected,
+                trail=trail if use_trail and remaining > 0.02 else None,
+                trail_now=trail_clock[0],
+                check_lock=True,
+            ):
+                return False
+        return True
 
     def interpolate(p0: tuple[float, float], p1: tuple[float, float], steps: int) -> bool:
         nonlocal last_pt
         prev_x, prev_y = p0
+        trail.start_segment(p0, p1)
         for step in range(1, steps + 1):
-            if user_interrupted((prev_x, prev_y)):
+            if user_interrupted((prev_x, prev_y), trail=trail, trail_now=trail_clock[0], check_lock=True):
                 return False
             t = step / steps
             nx = p0[0] + (p1[0] - p0[0]) * t
@@ -402,21 +451,23 @@ def _execute_seam_drag(
             )
             prev_x, prev_y = nx, ny
             last_pt = (nx, ny)
-            time.sleep(0.015)
+            trail.record(last_pt, trail_clock[0])
+            sleep_step(0.015)
         return True
 
     post_mouse_event(kCGEventMouseMoved, src_bounds.center_x, src_bounds.y + 4.0)
-    time.sleep(0.25)
+    sleep_step(0.25)
     post_mouse_event(kCGEventMouseMoved, src_pt[0], src_pt[1])
-    time.sleep(0.15)
-    if user_interrupted(src_pt):
+    sleep_step(0.15)
+    if user_interrupted(src_pt, check_lock=True):
         return False
 
     mouse_down = False
     try:
         post_mouse_event(kCGEventLeftMouseDown, src_pt[0], src_pt[1], click_state=1)
         mouse_down = True
-        time.sleep(0.15)
+        if not sleep_monitored(0.15, src_pt):
+            return False
 
         if not interpolate(src_pt, waypoint, steps=18):
             return False
@@ -424,14 +475,14 @@ def _execute_seam_drag(
         top_hover = (dst_bounds.center_x, dst_bounds.y + 8.0)
         if not interpolate(waypoint, top_hover, steps=12):
             return False
-        if user_interrupted(last_pt):
+        if not sleep_monitored(0.25, last_pt, use_trail=True):
             return False
-        time.sleep(0.25)
 
         if not interpolate(top_hover, dst_pt, steps=14):
             return False
 
-        time.sleep(0.15)
+        if not sleep_monitored(0.15, last_pt, use_trail=True):
+            return False
         return True
     finally:
         if mouse_down:
@@ -522,6 +573,10 @@ def _cmd_probe_drag(args: argparse.Namespace) -> int:
     }
 
     if args.revert and verified and moved is not None:
+        if is_disabled() or is_screen_locked():
+            result_payload["revert_aborted"] = "disabled_or_screen_locked"
+            _emit_output(json.dumps(result_payload, indent=2), args.out)
+            return 3
         rev_disp, rev_idx = moved
         _open_mission_control(args.delay, hover_displays=[rev_disp, src_disp])
         try:

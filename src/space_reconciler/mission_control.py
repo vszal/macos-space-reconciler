@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -192,9 +193,95 @@ def compute_reorder_drop_x(
     return _clamp_x(raw_x, spaces_bar, bounds)
 
 
+_SETTLE_GRACE_SECONDS = 0.12
+_ARRIVAL_SNAP_PX = 15.0
+_USER_ABORT_RADIUS_PX = 45.0
+
+
+def _point_to_segment_distance(
+    pt: tuple[float, float],
+    seg_a: tuple[float, float],
+    seg_b: tuple[float, float],
+) -> float:
+    """Return shortest Euclidean distance from pt to the line segment [seg_a, seg_b]."""
+    ax, ay = seg_a
+    bx, by = seg_b
+    px, py = pt
+    dx = bx - ax
+    dy = by - ay
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 1e-9:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len_sq))
+    proj_x = ax + t * dx
+    proj_y = ay + t * dy
+    return math.hypot(px - proj_x, py - proj_y)
+
+
+class _DragTrail:
+    """Time-bounded trailing polyline (120 ms window) + per-segment monotonic progress tracker."""
+
+    def __init__(self, start_pt: tuple[float, float], start_t: float, window_seconds: float = _SETTLE_GRACE_SECONDS) -> None:
+        self._window = float(window_seconds)
+        self._points: deque[tuple[float, tuple[float, float]]] = deque([(start_t, start_pt)])
+        self._seg_start: tuple[float, float] = start_pt
+        self._seg_end: tuple[float, float] = start_pt
+        self._max_seg_proj: float = 0.0
+
+    def start_segment(self, p0: tuple[float, float], p1: tuple[float, float]) -> None:
+        """Reset monotonic forward-progress tracking for a new linear drag segment."""
+        self._seg_start = p0
+        self._seg_end = p1
+        self._max_seg_proj = 0.0
+
+    def record(self, pt: tuple[float, float], now_t: float) -> None:
+        """Append a newly posted drag point and prune points older than the lag window."""
+        self._points.append((now_t, pt))
+        self.prune(now_t)
+
+    def prune(self, now_t: float) -> None:
+        """Drop trail points strictly older than now_t - window while preserving the bridging anchor."""
+        cutoff = now_t - self._window
+        while len(self._points) >= 2 and self._points[1][0] <= cutoff:
+            self._points.popleft()
+
+    def distance_to_trail(self, cur: tuple[float, float], now_t: float) -> float:
+        """Return shortest distance from cur to the active 120 ms trailing polyline."""
+        self.prune(now_t)
+        pts = [pt for _, pt in self._points]
+        if len(pts) == 1:
+            return math.hypot(cur[0] - pts[0][0], cur[1] - pts[0][1])
+        best = float("inf")
+        for idx in range(len(pts) - 1):
+            d = _point_to_segment_distance(cur, pts[idx], pts[idx + 1])
+            if d < best:
+                best = d
+        return best
+
+    def backtrack_distance(self, cur: tuple[float, float]) -> float:
+        """Return how far cur has pulled backward along the current segment from its furthest progress."""
+        ax, ay = self._seg_start
+        bx, by = self._seg_end
+        dx = bx - ax
+        dy = by - ay
+        seg_len = math.hypot(dx, dy)
+        if seg_len <= 1e-9:
+            return 0.0
+        proj = ((cur[0] - ax) * dx + (cur[1] - ay) * dy) / seg_len
+        clamped = max(0.0, min(seg_len, proj))
+        if clamped > self._max_seg_proj:
+            self._max_seg_proj = clamped
+            return 0.0
+        return self._max_seg_proj - clamped
+
+
 def _check_user_abort(
     expected_cursor: tuple[float, float] | None,
     *,
+    expected_origin: tuple[float, float] | None = None,
+    drag_trail: _DragTrail | None = None,
+    trail_now: float | None = None,
+    observed_cursor: tuple[float, float] | None = None,
     abort_event: threading.Event | None = None,
     is_locked_fn: Callable[[], bool] | None = None,
 ) -> None:
@@ -206,10 +293,44 @@ def _check_user_abort(
         raise UserAbortError("Escape key pressed during Mission Control actuation")
     if is_locked_fn is not None and is_locked_fn():
         raise UserAbortError("Screen locked during Mission Control actuation")
-    if expected_cursor is not None:
-        cur_x, cur_y = get_cursor_location()
-        if math.hypot(cur_x - expected_cursor[0], cur_y - expected_cursor[1]) > 45.0:
-            raise UserAbortError("User cursor movement detected during Mission Control actuation")
+    if expected_cursor is not None or drag_trail is not None:
+        cur = observed_cursor if observed_cursor is not None else get_cursor_location()
+        if drag_trail is not None:
+            now_t = time.monotonic() if trail_now is None else trail_now
+            dist = drag_trail.distance_to_trail(cur, now_t)
+            backtrack = drag_trail.backtrack_distance(cur)
+            ref = expected_cursor if expected_cursor is not None else cur
+            if dist > _USER_ABORT_RADIUS_PX:
+                raise UserAbortError(
+                    f"User cursor movement detected during Mission Control actuation "
+                    f"(mode=trail dist={dist:.1f}px cur=({cur[0]:.1f},{cur[1]:.1f}) "
+                    f"expected=({ref[0]:.1f},{ref[1]:.1f}))"
+                )
+            if backtrack > _USER_ABORT_RADIUS_PX:
+                raise UserAbortError(
+                    f"User cursor movement detected during Mission Control actuation "
+                    f"(mode=backtrack dist={backtrack:.1f}px cur=({cur[0]:.1f},{cur[1]:.1f}) "
+                    f"expected=({ref[0]:.1f},{ref[1]:.1f}))"
+                )
+        elif expected_cursor is not None and expected_origin is not None:
+            d_target = math.hypot(cur[0] - expected_cursor[0], cur[1] - expected_cursor[1])
+            d_origin = math.hypot(cur[0] - expected_origin[0], cur[1] - expected_origin[1])
+            dist = min(d_target, d_origin)
+            if dist > _USER_ABORT_RADIUS_PX:
+                raise UserAbortError(
+                    f"User cursor movement detected during Mission Control actuation "
+                    f"(mode=origin dist={dist:.1f}px cur=({cur[0]:.1f},{cur[1]:.1f}) "
+                    f"origin=({expected_origin[0]:.1f},{expected_origin[1]:.1f}) "
+                    f"expected=({expected_cursor[0]:.1f},{expected_cursor[1]:.1f}))"
+                )
+        elif expected_cursor is not None:
+            dist = math.hypot(cur[0] - expected_cursor[0], cur[1] - expected_cursor[1])
+            if dist > _USER_ABORT_RADIUS_PX:
+                raise UserAbortError(
+                    f"User cursor movement detected during Mission Control actuation "
+                    f"(mode=point dist={dist:.1f}px cur=({cur[0]:.1f},{cur[1]:.1f}) "
+                    f"expected=({expected_cursor[0]:.1f},{expected_cursor[1]:.1f}))"
+                )
 
 
 def _find_close_button_via_ax(thumb_rect: Rect) -> tuple[float, float] | None:
@@ -283,15 +404,43 @@ class MissionControlSession:
         self,
         seconds: float,
         expected_cursor: tuple[float, float] | None = None,
+        *,
+        settle_from: tuple[float, float] | None = None,
+        settle_grace: float = 0.0,
+        drag_trail: _DragTrail | None = None,
+        trail_clock: list[float] | None = None,
     ) -> None:
-        deadline = time.monotonic() + max(0.0, float(seconds))
+        start_mono = time.monotonic()
+        deadline = start_mono + max(0.0, float(seconds))
+        skipped_sleep = 0.0
+        settled = settle_from is None and drag_trail is None
         while True:
             now = time.monotonic()
+            elapsed_virtual = (now - start_mono) + skipped_sleep
             check_lock = (now - self._last_lock_check_mono) >= 0.25
             if check_lock:
                 self._last_lock_check_mono = now
+            cur: tuple[float, float] | None = None
+            if expected_cursor is not None or drag_trail is not None:
+                cur = get_cursor_location()
+            if not settled and expected_cursor is not None and cur is not None:
+                if math.hypot(cur[0] - expected_cursor[0], cur[1] - expected_cursor[1]) <= _ARRIVAL_SNAP_PX:
+                    settled = True
+                elif settle_grace > 0.0 and elapsed_virtual >= settle_grace:
+                    settled = True
+
+            active_trail = None if settled else drag_trail
+            trail_now = (
+                (trail_clock[0] + skipped_sleep)
+                if trail_clock is not None
+                else (now + skipped_sleep)
+            )
             _check_user_abort(
                 expected_cursor,
+                expected_origin=None if settled else settle_from,
+                drag_trail=active_trail,
+                trail_now=trail_now if active_trail is not None else None,
+                observed_cursor=cur,
                 abort_event=self._abort_event,
                 is_locked_fn=self._is_locked_fn if check_lock else None,
             )
@@ -304,6 +453,29 @@ class MissionControlSession:
             actual_slept = time.monotonic() - before_sleep
             if actual_slept < chunk * 0.25:
                 deadline -= chunk
+                skipped_sleep += chunk
+                if trail_clock is not None:
+                    trail_clock[0] += chunk
+            elif trail_clock is not None:
+                trail_clock[0] += actual_slept
+
+    def _move_cursor_checked(self, target_pt: tuple[float, float], wait_seconds: float) -> None:
+        """Post a cursor warp, tolerate async WindowServer delivery, and enforce arrival at target_pt."""
+        origin_pt = get_cursor_location()
+        post_mouse_event(kCGEventMouseMoved, target_pt[0], target_pt[1])
+        effective_grace = min(_SETTLE_GRACE_SECONDS, max(0.0, wait_seconds - 0.02))
+        self._sleep_checked(
+            wait_seconds,
+            target_pt,
+            settle_from=origin_pt,
+            settle_grace=effective_grace,
+        )
+        # Strict arrival postcondition: cursor must have settled near target_pt before continuing.
+        _check_user_abort(
+            target_pt,
+            abort_event=self._abort_event,
+            is_locked_fn=self._is_locked_fn,
+        )
 
     def _assert_actuation_ready(self, *, require_mc_open: bool = True) -> None:
         self._last_lock_check_mono = time.monotonic()
@@ -319,8 +491,7 @@ class MissionControlSession:
 
     def _hover_top(self, bounds: Rect) -> None:
         pt = (bounds.center_x, bounds.y + 4.0)
-        post_mouse_event(kCGEventMouseMoved, pt[0], pt[1])
-        self._sleep_checked(0.22, pt)
+        self._move_cursor_checked(pt, 0.22)
 
     def _require_display_layout(self, disp: DisplayState) -> SpacesBarLayout:
         self._assert_actuation_ready(require_mc_open=True)
@@ -349,8 +520,7 @@ class MissionControlSession:
             for disp in self._displays:
                 self._assert_actuation_ready(require_mc_open=True)
                 pt = (disp.bounds.center_x, disp.bounds.y + 4.0)
-                post_mouse_event(kCGEventMouseMoved, pt[0], pt[1])
-                self._sleep_checked(0.25, pt)
+                self._move_cursor_checked(pt, 0.25)
             return self
         except BaseException:
             self.__exit__(None, None, None)
@@ -377,8 +547,7 @@ class MissionControlSession:
     ) -> None:
         """Execute mouseDown at first point and interpolate through subsequent waypoints."""
         start_pt = segments[0][0]
-        post_mouse_event(kCGEventMouseMoved, start_pt[0], start_pt[1])
-        self._sleep_checked(0.14, start_pt)
+        self._move_cursor_checked(start_pt, 0.14)
         self._assert_actuation_ready(require_mc_open=True)
         _check_user_abort(
             start_pt,
@@ -393,12 +562,17 @@ class MissionControlSession:
             mouse_down = True
             self._sleep_checked(down_hold, start_pt)
 
+            trail_clock = [time.monotonic()]
+            trail = _DragTrail(start_pt, trail_clock[0], window_seconds=_SETTLE_GRACE_SECONDS)
             for target_pt, steps, post_pause in segments[1:]:
                 p0 = last_pt
                 prev_x, prev_y = p0
+                trail.start_segment(p0, target_pt)
                 for step in range(1, steps + 1):
                     _check_user_abort(
                         (prev_x, prev_y),
+                        drag_trail=trail,
+                        trail_now=trail_clock[0],
                         abort_event=self._abort_event,
                     )
                     t = step / steps
@@ -413,9 +587,27 @@ class MissionControlSession:
                     )
                     prev_x, prev_y = nx, ny
                     last_pt = (nx, ny)
-                    self._sleep_checked(step_sleep, last_pt)
+                    trail.record(last_pt, trail_clock[0])
+                    self._sleep_checked(
+                        step_sleep,
+                        last_pt,
+                        drag_trail=trail,
+                        trail_clock=trail_clock,
+                        settle_grace=0.0,
+                    )
                 if post_pause > 0.0:
-                    self._sleep_checked(post_pause, last_pt)
+                    self._sleep_checked(
+                        post_pause,
+                        last_pt,
+                        drag_trail=trail,
+                        trail_clock=trail_clock,
+                        settle_grace=min(_SETTLE_GRACE_SECONDS, max(0.0, post_pause - 0.02)),
+                    )
+                    _check_user_abort(
+                        last_pt,
+                        abort_event=self._abort_event,
+                        is_locked_fn=self._is_locked_fn,
+                    )
         finally:
             if mouse_down:
                 post_mouse_event(kCGEventLeftMouseUp, last_pt[0], last_pt[1], click_state=1)
@@ -427,8 +619,7 @@ class MissionControlSession:
         layout = self._require_display_layout(disp)
         target_rect = layout.thumbnails[idx]
         click_pt = (target_rect.center_x, target_rect.center_y)
-        post_mouse_event(kCGEventMouseMoved, click_pt[0], click_pt[1])
-        self._sleep_checked(0.12, click_pt)
+        self._move_cursor_checked(click_pt, 0.14)
         self._assert_actuation_ready(require_mc_open=True)
         _check_user_abort(
             click_pt,
@@ -509,7 +700,7 @@ class MissionControlSession:
                 (src_pt, 0, 0.0),
                 (waypoint, 18, 0.0),
                 (top_hover, 12, 0.25),
-                (dst_pt, 14, 0.12),
+                (dst_pt, 14, 0.14),
             ]
         )
 
@@ -572,17 +763,20 @@ class MissionControlSession:
 
         # Hover thumbnail center to reveal the close badge.
         hover_pt = (thumb_rect.center_x, thumb_rect.center_y)
-        post_mouse_event(kCGEventMouseMoved, hover_pt[0], hover_pt[1])
-        self._sleep_checked(0.25, hover_pt)
+        self._move_cursor_checked(hover_pt, 0.25)
         self._assert_actuation_ready(require_mc_open=True)
 
         close_pt = _find_close_button_via_ax(thumb_rect)
         if close_pt is None:
             raise RuntimeError(f"Refusing delete_empty_space: AX close button not found for {target_sp.uuid}")
 
-        post_mouse_event(kCGEventMouseMoved, close_pt[0], close_pt[1])
-        self._sleep_checked(0.10, close_pt)
+        self._move_cursor_checked(close_pt, 0.14)
         self._assert_actuation_ready(require_mc_open=True)
+        _check_user_abort(
+            close_pt,
+            abort_event=self._abort_event,
+            is_locked_fn=self._is_locked_fn,
+        )
 
         mouse_down = False
         try:
