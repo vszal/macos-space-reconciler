@@ -194,6 +194,26 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(tracker.on_snapshot_observed(dual, now=25.0), LifecycleState.RECONCILING)
         self.assertEqual(tracker.external_display_uuid, "EXT-MON-1")
 
+    def test_stable_dual_display_with_unknown_ext_uuid_binds_without_demotion(self) -> None:
+        tracker = LifecycleTracker()
+        dual = _snap(["B1"], ["E1"], ext_disp_uuid="EXT-MON-1")
+        # Reconcile succeeds (e.g. startup or hotkey restore) before first poll records external_display_uuid.
+        self.assertEqual(
+            tracker.on_reconcile_finished(success=True, aligned=True, now=10.0),
+            LifecycleState.STABLE_DUAL_DISPLAY,
+        )
+        self.assertIsNone(tracker.external_display_uuid)
+
+        # First poll binds external_display_uuid while keeping STABLE_DUAL_DISPLAY and last_event_ts intact.
+        self.assertEqual(tracker.on_snapshot_observed(dual, now=12.0), LifecycleState.STABLE_DUAL_DISPLAY)
+        self.assertEqual(tracker.external_display_uuid, "EXT-MON-1")
+        self.assertEqual(tracker.last_event_ts, 10.0)
+
+        # A subsequent swap to a different external monitor still transitions to RECONCILING.
+        swapped = _snap(["B1"], ["E1"], ext_disp_uuid="EXT-MON-2")
+        self.assertEqual(tracker.on_snapshot_observed(swapped, now=20.0), LifecycleState.RECONCILING)
+        self.assertEqual(tracker.external_display_uuid, "EXT-MON-2")
+
 
 if __name__ == "__main__":
     unittest.main()

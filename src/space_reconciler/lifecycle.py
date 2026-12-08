@@ -86,7 +86,19 @@ class LifecycleTracker:
             return self.on_single_display(now)
 
         ext_uuid = external[0].uuid.upper()
-        if self.state == LifecycleState.SINGLE_DISPLAY or self.external_display_uuid != ext_uuid:
+        monitor_swapped = (
+            self.external_display_uuid is not None
+            and self.external_display_uuid != ext_uuid
+        )
+        first_attach_while_unsettled = (
+            self.external_display_uuid is None
+            and self.state != LifecycleState.STABLE_DUAL_DISPLAY
+        )
+        if (
+            self.state == LifecycleState.SINGLE_DISPLAY
+            or monitor_swapped
+            or first_attach_while_unsettled
+        ):
             self.state = LifecycleState.RECONCILING
             self.last_event_ts = now
             self._clear_pending()
