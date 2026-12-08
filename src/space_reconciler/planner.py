@@ -295,13 +295,53 @@ def build_plan(
         for sp in d.spaces
         if sp.space_type == 0 and sp.uuid.strip()
     }
-    target_uuids = {
-        "builtin": [e.uuid.upper() for e in cfg.builtin if e.uuid.upper() in live_desktop_uuids],
-        "external": [e.uuid.upper() for e in cfg.external if e.uuid.upper() in live_desktop_uuids],
+    builtin_targets: list[str] = []
+    seen_builtin: set[str] = set()
+    for e in cfg.builtin:
+        buuid = e.uuid.strip().upper()
+        if buuid and buuid in live_desktop_uuids and buuid not in seen_builtin:
+            builtin_targets.append(buuid)
+            seen_builtin.add(buuid)
+
+    ext_live_cfg = {
+        e.uuid.strip().upper()
+        for e in cfg.external
+        if e.uuid.strip().upper() in live_desktop_uuids
     }
-    tracked_uuids = set(target_uuids["builtin"]) | set(target_uuids["external"])
+    tracked_uuids = seen_builtin | ext_live_cfg
     if not tracked_uuids:
         return ReconcilePlan(steps=[], already_aligned=False, reason="no_tracked_spaces_found")
+
+    untracked_ext_uuids = [
+        sp.uuid.strip().upper()
+        for sp in external_displays[0].spaces
+        if sp.space_type == 0
+        and sp.uuid.strip()
+        and sp.uuid.strip().upper() not in tracked_uuids
+    ]
+    untracked_idx = 0
+    external_targets: list[str] = []
+    seen_external: set[str] = set()
+    for e in cfg.external:
+        euuid = e.uuid.strip().upper()
+        if not euuid:
+            continue
+        if euuid in live_desktop_uuids:
+            if euuid not in seen_external:
+                external_targets.append(euuid)
+                seen_external.add(euuid)
+        elif untracked_idx < len(untracked_ext_uuids):
+            sub_uuid = untracked_ext_uuids[untracked_idx]
+            untracked_idx += 1
+            if sub_uuid not in seen_external:
+                external_targets.append(sub_uuid)
+                seen_external.add(sub_uuid)
+                tracked_uuids.add(sub_uuid)
+
+    target_uuids = {
+        "builtin": builtin_targets,
+        "external": external_targets,
+    }
 
     sim: dict[str, list[SpaceState]] = {
         "builtin": list(builtin_displays[0].spaces),

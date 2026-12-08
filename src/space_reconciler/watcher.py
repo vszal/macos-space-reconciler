@@ -125,7 +125,7 @@ class SpaceWatcher:
         is_disabled_fn: Callable[[], bool] = is_disabled,
         idle_fn: Callable[[], float] = seconds_since_user_input,
         notify_fn: Callable[[str, str], None] = send_notification,
-        poll_interval_seconds: float = 2.0,
+        poll_interval_seconds: float = 1.0,
         max_idle_defer_seconds: float = 10.0,
     ) -> None:
         self._wall_clock = wall_clock
@@ -167,6 +167,7 @@ class SpaceWatcher:
         self._prev_mono: float | None = None
         self._prev_locked: bool | None = None
         self._last_display_sig: list[tuple[str, str]] | None = None
+        self._pending_reconfig_at: float | None = None
 
     def _safe_load_config(self) -> tuple[LayoutConfig | None, bool]:
         try:
@@ -219,8 +220,8 @@ class SpaceWatcher:
         with self._lock:
             now_mono = self._mono_clock()
             self._consecutive_lock_retries = 0
+            self._pending_reconfig_at = now_mono
             self.lifecycle.on_display_reconfig(now_mono)
-            self.schedule_reconcile(now_mono=now_mono)
 
     def _apply_reconcile_result_locked(
         self,
@@ -242,6 +243,11 @@ class SpaceWatcher:
             return
         if res.status in ("screen_locked", "disabled"):
             self._consecutive_lock_retries = 0
+            return
+        if res.status == "requires_2_displays":
+            self._consecutive_lock_retries = 0
+            self._last_display_sig = []
+            self.lifecycle.on_single_display(end_mono)
             return
         self._consecutive_lock_retries = 0
         self.lifecycle.on_reconcile_finished(success=False, aligned=False, now=end_mono)
@@ -312,6 +318,7 @@ class SpaceWatcher:
                             return
                         self._pending_reconcile_at = None
                         self._pending_reconcile_first_at = None
+                        self._pending_reconfig_at = None
                         now_mono = self._mono_clock()
 
                     self._execute_reconcile(latest_cfg, now_mono)
@@ -374,6 +381,12 @@ class SpaceWatcher:
 
         with self._lock:
             disabled = self._is_disabled_fn()
+            reconfig_mono = self._pending_reconfig_at
+            if reconfig_mono is not None:
+                self._pending_reconfig_at = None
+                _log_watcher_event("display_reconfig")
+                if not disabled:
+                    self.schedule_reconcile(now_mono=reconfig_mono)
             if self._reconciling:
                 if disabled:
                     self._actuation_abort_event.set()
@@ -463,9 +476,13 @@ class SpaceWatcher:
                     self._last_display_sig is not None
                     and displays_sig != self._last_display_sig
                     and new_state == LifecycleState.RECONCILING
-                    and self._pending_reconcile_at is None
                 ):
                     self.schedule_reconcile(now_mono=now_mono)
+                    if topo is not None:
+                        _log_watcher_event(
+                            "display_attach_detected",
+                            {"displays": len(displays_sig)},
+                        )
                 self._last_display_sig = displays_sig
 
                 if (

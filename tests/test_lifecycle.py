@@ -177,6 +177,23 @@ class LifecycleTest(unittest.TestCase):
         swapped = _snap(["B1"], ["E1", "E2"], ext_disp_uuid="EXT-MON-2")
         self.assertEqual(tracker.on_snapshot_observed(swapped, now=40.0), LifecycleState.RECONCILING)
 
+    def test_on_single_display_and_attach_from_dirty_wait(self) -> None:
+        tracker = LifecycleTracker()
+        dual = _snap(["B1"], ["E1"], ext_disp_uuid="EXT-MON-1")
+        tracker.on_snapshot_observed(dual, now=10.0)
+        self.assertEqual(tracker.external_display_uuid, "EXT-MON-1")
+
+        # on_single_display transitions to SINGLE_DISPLAY and clears external_display_uuid.
+        self.assertEqual(tracker.on_single_display(now=15.0), LifecycleState.SINGLE_DISPLAY)
+        self.assertIsNone(tracker.external_display_uuid)
+
+        # Attaching an external display (None -> EXT-MON-1) from DIRTY_WAIT transitions to RECONCILING.
+        tracker.on_reconcile_finished(success=False, aligned=False, now=20.0)
+        self.assertEqual(tracker.state, LifecycleState.DIRTY_WAIT)
+        self.assertIsNone(tracker.external_display_uuid)
+        self.assertEqual(tracker.on_snapshot_observed(dual, now=25.0), LifecycleState.RECONCILING)
+        self.assertEqual(tracker.external_display_uuid, "EXT-MON-1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -236,7 +236,7 @@ class PlannerTest(unittest.TestCase):
             [_sp(1, "B1")],
             [_sp(2, "BLANK", wins=0), _sp(20, "FS_E", stype=4)],
         )
-        plan_sole = build_plan(snap_sole_desktop, _cfg(["B1"], ["E1"]))
+        plan_sole = build_plan(snap_sole_desktop, _cfg(["B1"], []))
         self.assertFalse(any(isinstance(s, DeleteEmptySpace) for s in plan_sole.steps))
 
     def test_one_space_invariant_swap_patterns(self) -> None:
@@ -320,6 +320,59 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual([m.space_uuid for m in moves], ["E2", "E1"])
         final = _apply_plan(snap, plan.steps)
         self.assertEqual(final["external"], ["E1", "E2"])
+
+    def test_different_external_monitor_preserves_far_left_anchor_slot(self) -> None:
+        cfg = _cfg(["B1", "B2"], ["E1_HOME", "E2", "E3", "E4"])
+        for wins in (0, 1):
+            with self.subTest(wins=wins):
+                snap = _snap(
+                    [_sp(1, "B1"), _sp(2, "B2"), _sp(3, "E2"), _sp(4, "E3"), _sp(5, "E4")],
+                    [_sp(100, "E1_OFFICE", wins=wins)],
+                )
+                plan = build_plan(snap, cfg)
+                self.assertFalse(any(isinstance(s, DeleteEmptySpace) for s in plan.steps))
+                self.assertFalse(any(isinstance(s, ReorderSpaceOnDisplay) for s in plan.steps))
+                moves = [s for s in plan.steps if isinstance(s, MoveSpaceToDisplay)]
+                self.assertEqual([m.space_uuid for m in moves], ["E2", "E3", "E4"])
+                final = _apply_plan(snap, plan.steps)
+                self.assertEqual(final["builtin"], ["B1", "B2"])
+                self.assertEqual(final["external"], ["E1_OFFICE", "E2", "E3", "E4"])
+
+    def test_displaced_new_anchor_reorders_to_slot_zero(self) -> None:
+        cfg = _cfg(["B1", "B2"], ["E1_HOME", "E2", "E3", "E4"])
+        snap = _snap(
+            [_sp(1, "B1"), _sp(2, "B2")],
+            [_sp(3, "E2"), _sp(4, "E3"), _sp(100, "E1_OFFICE", wins=0), _sp(5, "E4")],
+        )
+        plan = build_plan(snap, cfg)
+        self.assertFalse(any(isinstance(s, DeleteEmptySpace) for s in plan.steps))
+        final = _apply_plan(snap, plan.steps)
+        self.assertEqual(final["external"], ["E1_OFFICE", "E2", "E3", "E4"])
+
+    def test_missing_slot_keeps_anchor_and_deletes_surplus_blank_external_space(self) -> None:
+        cfg = _cfg(["B1"], ["E1_HOME", "E2"])
+        snap = _snap(
+            [_sp(1, "B1"), _sp(2, "E2")],
+            [_sp(100, "E1_OFFICE", wins=0), _sp(101, "EXTRA_BLANK", wins=0)],
+        )
+        plan = build_plan(snap, cfg)
+        deletes = [s for s in plan.steps if isinstance(s, DeleteEmptySpace)]
+        self.assertEqual(deletes, [DeleteEmptySpace("EXTRA_BLANK", "external")])
+        final = _apply_plan(snap, plan.steps)
+        self.assertEqual(final["external"], ["E1_OFFICE", "E2"])
+
+    def test_untracked_builtin_space_not_substituted_into_missing_external_slot(self) -> None:
+        cfg = _cfg(["B1"], ["E1_HOME", "E2"])
+        snap = _snap(
+            [_sp(1, "B1"), _sp(99, "BUILTIN_EXTRA", wins=0)],
+            [_sp(2, "E2")],
+        )
+        plan = build_plan(snap, cfg)
+        self.assertTrue(plan.already_aligned)
+        self.assertEqual(plan.steps, [])
+        final = _apply_plan(snap, plan.steps)
+        self.assertEqual(final["builtin"], ["B1", "BUILTIN_EXTRA"])
+        self.assertEqual(final["external"], ["E2"])
 
 
 if __name__ == "__main__":

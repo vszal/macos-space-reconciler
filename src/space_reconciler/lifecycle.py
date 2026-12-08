@@ -69,22 +69,24 @@ class LifecycleTracker:
             self.state = LifecycleState.RECONCILING
         return self.state
 
+    def on_single_display(self, now: float) -> LifecycleState:
+        """Record a single-display state and clear external display tracking."""
+        if self.state != LifecycleState.SINGLE_DISPLAY:
+            self.last_event_ts = now
+        self.state = LifecycleState.SINGLE_DISPLAY
+        self.external_display_uuid = None
+        self._clear_pending()
+        return self.state
+
     def on_snapshot_observed(self, snap: SystemSnapshot, now: float) -> LifecycleState:
         """Update lifecycle state from an observed display snapshot."""
         builtin = [d for d in snap.displays if d.role == "builtin"]
         external = [d for d in snap.displays if d.role == "external"]
         if len(snap.displays) != 2 or len(builtin) != 1 or len(external) != 1:
-            if self.state != LifecycleState.SINGLE_DISPLAY:
-                self.last_event_ts = now
-            self.state = LifecycleState.SINGLE_DISPLAY
-            self.external_display_uuid = None
-            self._clear_pending()
-            return self.state
+            return self.on_single_display(now)
 
         ext_uuid = external[0].uuid.upper()
-        if self.state == LifecycleState.SINGLE_DISPLAY or (
-            self.external_display_uuid is not None and self.external_display_uuid != ext_uuid
-        ):
+        if self.state == LifecycleState.SINGLE_DISPLAY or self.external_display_uuid != ext_uuid:
             self.state = LifecycleState.RECONCILING
             self.last_event_ts = now
             self._clear_pending()

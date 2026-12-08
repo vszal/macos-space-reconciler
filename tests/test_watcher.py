@@ -55,19 +55,25 @@ class FakeClock:
         self.mono += mono_advance
 
 
-def _make_snap(builtin_uuids: list[str], external_uuids: list[str], ts: float = 1700000000.0) -> SystemSnapshot:
-    return SystemSnapshot(
-        displays=[
-            DisplayState(
-                1,
-                "BUILTIN",
-                "builtin",
-                True,
-                True,
-                Rect(0.0, 0.0, 1728.0, 1117.0),
-                [SpaceState(i + 1, u, 0, i == 0, 1) for i, u in enumerate(builtin_uuids)],
-                1,
-            ),
+def _make_snap(
+    builtin_uuids: list[str],
+    external_uuids: list[str] | None,
+    ts: float = 1700000000.0,
+) -> SystemSnapshot:
+    displays = [
+        DisplayState(
+            1,
+            "BUILTIN",
+            "builtin",
+            True,
+            True,
+            Rect(0.0, 0.0, 1728.0, 1117.0),
+            [SpaceState(i + 1, u, 0, i == 0, 1) for i, u in enumerate(builtin_uuids)],
+            1,
+        )
+    ]
+    if external_uuids is not None:
+        displays.append(
             DisplayState(
                 2,
                 "EXT",
@@ -77,10 +83,9 @@ def _make_snap(builtin_uuids: list[str], external_uuids: list[str], ts: float = 
                 Rect(-431.0, -1440.0, 2560.0, 1440.0),
                 [SpaceState(10 + i, u, 0, i == 0, 1) for i, u in enumerate(external_uuids)],
                 10,
-            ),
-        ],
-        timestamp=ts,
-    )
+            )
+        )
+    return SystemSnapshot(displays=displays, timestamp=ts)
 
 
 class WatcherTest(unittest.TestCase):
@@ -769,6 +774,161 @@ class WatcherTest(unittest.TestCase):
         self.assertLess(elapsed_ms, 20.0)
         rc = run_loop_tick(0.01)
         self.assertIsInstance(rc, int)
+
+    def test_unlock_single_display_then_delayed_attach_reconciles_without_dirty_wait(self) -> None:
+        clock = FakeClock()
+        cfg = LayoutConfig(
+            builtin=[SpaceEntry("B1")],
+            external=[SpaceEntry("E1")],
+            options=ReconcilerOptions(reconcile_debounce_seconds=3.0, min_idle_seconds=1.0),
+        )
+        locked = True
+        dual_attached = False
+        reconcile_statuses: list[str] = []
+
+        def fake_topology() -> tuple[list[tuple[str, str]], tuple[tuple[str, ...], tuple[str, ...]] | None]:
+            if dual_attached:
+                return ([("builtin", "BUILTIN"), ("external", "EXT")], (("B1", "E1"), ("E2",)))
+            return ([("builtin", "BUILTIN")], None)
+
+        def fake_reconcile(_c: LayoutConfig) -> ReconcileResult:
+            if not dual_attached:
+                res = ReconcileResult("requires_2_displays", 0, 1.0, "requires_2_displays", False)
+            else:
+                res = ReconcileResult("restored", 1, 5.0, "aligned", True)
+            reconcile_statuses.append(res.status)
+            return res
+
+        watcher = SpaceWatcher(
+            wall_clock=lambda: clock.wall,
+            mono_clock=lambda: clock.mono,
+            fast_topology_fn=fake_topology,
+            snapshot_fn=lambda: _make_snap(["B1", "E1"], ["E2"] if dual_attached else None, clock.wall),
+            reconcile_fn=fake_reconcile,
+            load_config_fn=lambda: cfg,
+            is_locked_fn=lambda: locked,
+            is_disabled_fn=lambda: False,
+            idle_fn=lambda: 5.0,
+            notify_fn=lambda _t, _m: None,
+        )
+        # Initial locked poll with 1 display.
+        watcher.step()
+        self.assertEqual(watcher.lifecycle.state, LifecycleState.SINGLE_DISPLAY)
+
+        # Screen unlocks while external display is still disconnected.
+        clock.advance(1.0)
+        locked = False
+        watcher.step()
+        clock.advance(3.1)
+        self.assertEqual(watcher.step(), "reconciled:requires_2_displays")
+        self.assertEqual(watcher.lifecycle.state, LifecycleState.SINGLE_DISPLAY)
+        self.assertIsNone(watcher.lifecycle.external_display_uuid)
+
+        # 1s later external monitor attaches -> poll detects attach, transitions to RECONCILING, and reconciles.
+        clock.advance(1.0)
+        dual_attached = True
+        self.assertEqual(watcher.step(), "state:reconciling")
+        self.assertEqual(watcher.lifecycle.state, LifecycleState.RECONCILING)
+
+        clock.advance(3.1)
+        self.assertEqual(watcher.step(), "reconciled:restored")
+        self.assertEqual(watcher.lifecycle.state, LifecycleState.STABLE_DUAL_DISPLAY)
+        self.assertEqual(reconcile_statuses, ["requires_2_displays", "restored"])
+
+        attach_events = [
+            json.loads(line)
+            for line in get_log_path().read_text(encoding="utf-8").splitlines()
+            if '"display_attach_detected"' in line
+        ]
+        self.assertEqual(len(attach_events), 1)
+        self.assertEqual(attach_events[0]["displays"], 2)
+
+    def test_display_attach_during_unlock_debounce_refreshes_deadline(self) -> None:
+        clock = FakeClock()
+        cfg = LayoutConfig(
+            builtin=[SpaceEntry("B1")],
+            external=[SpaceEntry("E1")],
+            options=ReconcilerOptions(reconcile_debounce_seconds=3.0, min_idle_seconds=1.0),
+        )
+        locked = True
+        dual_attached = False
+        reconcile_calls = 0
+
+        def fake_topology() -> tuple[list[tuple[str, str]], tuple[tuple[str, ...], tuple[str, ...]] | None]:
+            if dual_attached:
+                return ([("builtin", "BUILTIN"), ("external", "EXT")], (("B1", "E1"), ("E2",)))
+            return ([("builtin", "BUILTIN")], None)
+
+        def fake_reconcile(_c: LayoutConfig) -> ReconcileResult:
+            nonlocal reconcile_calls
+            reconcile_calls += 1
+            return ReconcileResult("restored", 1, 4.0, "aligned", True)
+
+        watcher = SpaceWatcher(
+            wall_clock=lambda: clock.wall,
+            mono_clock=lambda: clock.mono,
+            fast_topology_fn=fake_topology,
+            snapshot_fn=lambda: _make_snap(["B1", "E1"], ["E2"] if dual_attached else None, clock.wall),
+            reconcile_fn=fake_reconcile,
+            load_config_fn=lambda: cfg,
+            is_locked_fn=lambda: locked,
+            is_disabled_fn=lambda: False,
+            idle_fn=lambda: 5.0,
+            notify_fn=lambda _t, _m: None,
+        )
+        watcher.step()
+
+        # Unlock at t=101 schedules reconcile at t=104.
+        clock.advance(1.0)
+        locked = False
+        watcher.step()
+
+        # Display attaches at t=102 -> debounce refreshes to t=105.
+        clock.advance(1.0)
+        dual_attached = True
+        watcher.step()
+
+        # At t=104.1 (past original unlock deadline), reconcile has NOT fired yet.
+        clock.advance(2.1)
+        watcher.step()
+        self.assertEqual(reconcile_calls, 0)
+
+        # At t=105.1 (past refreshed deadline), reconcile executes.
+        clock.advance(1.0)
+        self.assertEqual(watcher.step(), "reconciled:restored")
+        self.assertEqual(reconcile_calls, 1)
+
+    def test_handle_display_reconfig_defers_all_io_to_step(self) -> None:
+        clock = FakeClock()
+        load_calls = 0
+
+        def corrupt_load() -> LayoutConfig | None:
+            nonlocal load_calls
+            load_calls += 1
+            raise ValueError("corrupt layout.json")
+
+        watcher = SpaceWatcher(
+            wall_clock=lambda: clock.wall,
+            mono_clock=lambda: clock.mono,
+            fast_topology_fn=lambda: ([("builtin", "BUILTIN")], None),
+            snapshot_fn=lambda: _make_snap(["B1"], None, clock.wall),
+            reconcile_fn=lambda _c: ReconcileResult("requires_2_displays", 0, 1.0, "requires_2_displays", False),
+            load_config_fn=corrupt_load,
+            is_locked_fn=lambda: False,
+            is_disabled_fn=lambda: False,
+            idle_fn=lambda: 5.0,
+            notify_fn=lambda _t, _m: None,
+        )
+        watcher.handle_display_reconfig()
+        self.assertEqual(load_calls, 0)
+        self.assertFalse(get_log_path().exists())
+
+        watcher.step()
+        self.assertEqual(load_calls, 1)
+        lines = [json.loads(line) for line in get_log_path().read_text(encoding="utf-8").splitlines()]
+        events = [entry.get("event") for entry in lines]
+        self.assertIn("display_reconfig", events)
+        self.assertIn("config_load_error", events)
 
 
 if __name__ == "__main__":
